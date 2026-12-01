@@ -96,9 +96,34 @@
 - **相对目标**：模型常驻 69 MB（目标 ≤ 200 MB ✅）；典型截图 50–260 ms；首次使用多付 300 ms 加载。
 - **后续优化方向**（未做）：int8 量化模型、检测输入按内容自适应缩放、rec 分桶更细。
 
+## 阶段 2：原生界面（2026-12-01）
+
+构建：`cargo build --release -p featherocr-app`，运行 `featherocr-app.exe --bench`（同一进程内真实抓屏 + 真实识别，输出 JSON）。每项重复 3 次，取范围。
+
+| 指标 | 数值 | 说明 |
+|---|---|---|
+| 冷启动到托盘就绪（真实 GUI） | 144 – 171 ms | 含 eframe 窗口创建、CJK 字体读取、托盘、快捷键注册、引擎初始化（不加载模型） |
+| 冷启动到托盘就绪（轻量 `--bench`） | 16 – 20 ms | 不创建 eframe 窗口，仅作对照 |
+| 常驻内存（空闲，工作集） | 11.6 MB | 托盘常驻、模型未加载 |
+| 模型加载后内存 | 136 – 140 MB | 含 egui / 字体 / ORT 环境 / 模型 |
+| 空闲卸载后内存 | 38 – 39 MB | 模型已释放，ORT 环境与字体仍在进程内 |
+| 抓屏（760×220 区域） | 5 – 9 ms | GDI BitBlt + GetDIBits，BGRA 直达引擎，无编码 |
+| 截图到出字（模型已加载） | 470 – 488 ms | 实时桌面区域识别，212 字符 |
+| 截图到出字（首次，含模型加载） | 838 – 895 ms | 首次识别额外付约 370 ms 加载模型 |
+
+说明：
+- 这里的"截图到出字"抓的是真实屏幕区域（含大量文字），比阶段 0 的合成夹具（50–260 ms）内容更多，因此耗时更长；两者的识别器相同。
+- 空闲卸载阈值默认 60 s；卸载后再次识别会重新加载模型（约 370 ms）。
+- 选区覆盖层已用真实屏幕截图验证：冻结画面、整屏压暗、置顶窗口均正常；本自动化环境无法注入鼠标/键盘按键，拖拽与 ESC 需人工在桌面验证。
+
 ## 复现
 
 ```powershell
+# 阶段 2：原生界面
+cargo run -p featherocr-app --release -- --bench
+cargo run -p featherocr-capture --release --example select   # 手动拖拽选区验证
+
+# 阶段 0：引擎基准
 cargo run -p featherocr-bench --release -- --provider cpu --repeat 15 --json bench-results/cpu_v5.json
 cargo run -p featherocr-bench --release -- --provider dml --dll vendor/onnxruntime/directml/onnxruntime.dll --repeat 15
 cargo run -p featherocr-bench --release -- --model-set v4 --models models/pp-ocrv4-mobile --repeat 15

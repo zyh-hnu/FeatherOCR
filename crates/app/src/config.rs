@@ -1,0 +1,84 @@
+//! 配置持久化（JSON，位于用户配置目录）。
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// 全局快捷键，格式见 `global-hotkey` 的 HotKey::from_str。
+    pub hotkey: String,
+    /// 识别完成后自动复制到剪贴板。
+    pub auto_copy: bool,
+    /// 推理提供者："cpu" 或 "directml"。
+    pub provider: String,
+    /// 空闲多少秒后卸载模型（0 = 从不卸载）。
+    pub idle_unload_secs: u64,
+    /// 结果弹窗是否显示各阶段耗时。
+    pub show_timing: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            hotkey: "Ctrl+Shift+F9".into(),
+            auto_copy: true,
+            provider: "cpu".into(),
+            idle_unload_secs: 60,
+            show_timing: false,
+        }
+    }
+}
+
+fn path() -> Result<PathBuf> {
+    let dir = dirs::config_dir().context("找不到用户配置目录")?.join("FeatherOCR");
+    Ok(dir.join("config.json"))
+}
+
+impl Config {
+    pub fn load() -> Result<Self> {
+        let path = path()?;
+        if !path.is_file() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("读取配置失败：{}", path.display()))?;
+        // Windows 上用 PowerShell 写出的 UTF-8 常带 BOM，serde_json 不接受。
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        serde_json::from_str(text).with_context(|| format!("解析配置失败：{}", path.display()))
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let path = path()?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = serde_json::to_string_pretty(self)?;
+        std::fs::write(&path, text).with_context(|| format!("写入配置失败：{}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_is_reasonable() {
+        let c = Config::default();
+        assert_eq!(c.hotkey, "Ctrl+Shift+F9");
+        assert!(c.auto_copy);
+        assert_eq!(c.provider, "cpu");
+        assert_eq!(c.idle_unload_secs, 60);
+    }
+
+    #[test]
+    fn serde_roundtrip() {
+        let c = Config { hotkey: "Ctrl+Shift+X".into(), auto_copy: false, ..Default::default() };
+        let json = serde_json::to_string(&c).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.hotkey, "Ctrl+Shift+X");
+        assert!(!back.auto_copy);
+    }
+}

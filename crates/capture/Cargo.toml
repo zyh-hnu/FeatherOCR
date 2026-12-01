@@ -9,8 +9,6 @@ description = "屏幕捕获：多显示器、DPI 感知、区域裁剪，输出 
 
 [dependencies]
 anyhow.workspace = true
-thiserror.workspace = true
-tracing.workspace = true
 
 # 目前只支持 Windows，直接在 [dependencies] 声明所需 Win32 特性
 [dependencies.windows]
@@ -19,5 +17,7 @@ features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_System_LibraryLoader",
 ]

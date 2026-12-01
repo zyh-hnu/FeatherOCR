@@ -56,8 +56,12 @@ pub struct OcrResult { pub blocks: Vec<TextBlock>, pub text: String, pub elapsed
 
 版本统一在根 `Cargo.toml` 的 `[workspace.dependencies]` 管理。
 
-## 尚未决定
+## 关键决定（已落实）
 
-- 执行提供者策略：固定 CPU / 固定 DirectML / 按图片尺寸自动选择 — 等阶段 0 数据
-- 结果弹窗是否支持逐块点击复制 — MVP 先做整段复制
-- 模型空闲卸载的时间阈值 — 等测出模型加载耗时后定
+- 执行提供者：默认 CPU，DirectML 作为可选"高速模式"（ADR 0006）
+- 结果弹窗支持整段选中复制；逐块点击复制留待阶段 3
+- 模型空闲 60 秒后卸载；快捷键默认 `Ctrl+Shift+F9`，占用时回退 `Ctrl+Alt+F9` / `F9`
+
+## 选区覆盖层坐标系
+
+`capture::capture_selection()` 先把虚拟桌面冻结到离屏位图（GDI `BitBlt`），再创建覆盖整个虚拟桌面的置顶 Win32 窗口，最后从冻结位图直接取选区像素。进程启动时调用 `ensure_dpi_aware()`（per-monitor-v2），所有坐标均为**物理像素**；副屏负坐标由 `virtual_desktop_rect()` 处理，因此混合 DPI 下选区不会错位，且不会拍到覆盖层自身。鼠标/ESC/Enter 除窗口消息外还用 `GetAsyncKeyState` 兜底。
