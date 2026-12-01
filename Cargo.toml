@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/engine",
+    "crates/capture",
+    "crates/app",
+    "crates/bench",
+    "crates/umi-bridge",
+]
+
+# 统一管理第三方依赖版本（2026-11-30 按 crates.io 最新稳定版核对）。
+# 各 crate 一律写 `xxx.workspace = true`，不要各自写版本号。
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.85"
+license = "TODO"          # 待定：MIT / Apache-2.0，见 docs/decisions
+repository = "TODO"
+publish = false
+
+[workspace.dependencies]
+# --- 界面 ---
+eframe = "0.37"
+egui = "0.37"
+egui_extras = "0.37"
+# --- 系统集成 ---
+global-hotkey = "0.10"   # 全局快捷键
+arboard = "3.7"          # 剪贴板
+windows = "0.62"         # Win32：屏幕捕获 / 多显示器 / DPI
+# --- 推理 ---
+ort = { version = "2.0.0-rc.15", features = ["load-dynamic"] }
+ndarray = "0.17"
+# --- 图像 ---
+image = "0.25"
+# --- 基础设施 ---
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# --- 测试 / 基准 ---
+criterion = { version = "0.8", features = ["html_reports"] }
+
+# 发布构建：体积优先（目标之一是安装包小）
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

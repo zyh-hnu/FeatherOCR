@@ -1,0 +1,85 @@
+# FeatherOCR
+
+> 轻量、快速、低内存的截图取字工具（Windows，Rust + egui + ONNX Runtime）。
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![CI](https://github.com/zyh-hnu/FeatherOCR/actions/workflows/ci.yml/badge.svg)](https://github.com/zyh-hnu/FeatherOCR/actions/workflows/ci.yml)
+
+从 [Umi-OCR](https://github.com/hiroi-sora/Umi-OCR) 二次开发而来：保留"截图 → 识别 → 复制"的核心体验，
+用 Rust 重写宿主程序，并把引擎升级到 PP-OCRv5（ONNX Runtime）。
+
+## 目标
+
+| 目标 | 说明 |
+|---|---|
+| 启动快 | 毫秒级，不依赖 Python / Qt 运行时 |
+| 内存低 | 目标常驻 200MB 以内（待基准验证） |
+| 识别准 | PP-OCRv5 mobile 检测 + 识别模型 |
+| 速度快 | 图片进程内零拷贝，省去 PNG 编码 / base64 / 管道传输 |
+
+## 状态
+
+**阶段 0：工具链与基准测试（环境已就绪，基准测试待做）** — 见 [开发进度](docs/progress.md)。
+
+MVP 范围：**只做截图取字**（全局快捷键 → 选区 → 识别 → 弹窗 → 复制）。批量、PDF、HTTP 接口不在 MVP 内。
+
+> ⚠️ 当前仓库是**开发脚手架**：各 crate 只有骨架代码，核心功能尚未实现。欢迎关注，暂时不适合日常使用。
+
+## 快速开始（开发者）
+
+环境要求：Windows x64、Rust stable（MSVC）、VS Build Tools（C++ 桌面开发）。
+
+```powershell
+# 1. 配置国内镜像（可选但推荐），详见 docs/dev-setup.md
+# 2. 下载模型（PP-OCRv5/v4 mobile，含 SHA256 校验）
+powershell -File tools/fetch-models.ps1
+
+# 3. 放置 ONNX Runtime dll 到 vendor/onnxruntime/{cpu,directml}/，详见 docs/dev-setup.md 第 3 节
+
+# 4. 检查环境
+powershell -File tools/check-env.ps1
+
+# 5. 构建
+cargo build --workspace
+cargo test --workspace
+```
+
+镜像、工具链下载链接、常见坑都在 [环境搭建](docs/dev-setup.md)。
+
+## 仓库结构
+
+```
+FeatherOCR/
+├── crates/
+│   ├── engine/       OCR 核心：模型加载、预处理、检测/分类/识别、排版后处理
+│   ├── capture/      屏幕捕获：多显示器、DPI、区域裁剪
+│   ├── app/          桌面程序：egui 界面、全局快捷键、托盘、流程编排
+│   ├── bench/        基准测试命令行（阶段 0 使用，长期保留做回归）
+│   └── umi-bridge/   兼容 Umi-OCR 插件管道协议的引擎（阶段 1 过渡产物）
+├── docs/             架构、路线图、进度、基准、环境搭建、决策记录、调研
+├── models/           模型权重（不入库，脚本下载）
+├── vendor/           onnxruntime.dll / DirectML.dll（不入库，手动放置）
+├── test-data/        真实测试图片（不入库，可能含隐私）
+├── tools/            环境检查、模型下载、打包等脚本
+└── .github/          CI：fmt / clippy / test / build
+```
+
+## 文档
+
+- [环境搭建（工具链下载链接）](docs/dev-setup.md) · [卸载指南](docs/uninstall.md)
+- [开发进度](docs/progress.md) · [路线图](docs/roadmap.md) · [架构](docs/architecture.md)
+- [基准测试](docs/benchmark.md) · [决策记录](docs/decisions/) · [调研笔记](docs/research/)
+
+## 技术栈与致谢
+
+- [Umi-OCR](https://github.com/hiroi-sora/Umi-OCR)（MIT）— 本项目的前身，排版后处理逻辑参考了它的 `tbpu` 模块
+- [PaddleOCR / PP-OCRv5](https://github.com/PaddlePaddle/PaddleOCR)（Apache-2.0）— 检测与识别模型
+- [ONNX Runtime](https://github.com/microsoft/onnxruntime)（MIT）— 推理引擎
+- [egui / eframe](https://github.com/emilk/egui)（MIT/Apache-2.0）— 界面
+- [ort](https://github.com/pykeio/ort)（MIT）— Rust 版 ONNX Runtime 绑定
+
+## 许可证
+
+[MIT](LICENSE) © FeatherOCR contributors
+
+依赖的模型与二进制有各自许可证，随发行包分发时请遵守其版权声明（见 LICENSE 末尾说明）。

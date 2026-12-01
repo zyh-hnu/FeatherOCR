@@ -1,0 +1,4 @@
+edition = "2021"
+max_width = 100
+use_small_heuristics = "Max"
+# 注意：imports_granularity / group_imports 是 nightly 专用选项，stable 工具链下不要开启

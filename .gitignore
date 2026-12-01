@@ -1,0 +1,35 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# IDE / 系统
+/.idea/
+/.vs/
+# quiet.md 等工具的本地缓存元数据
+/.quiet/
+Thumbs.db
+Desktop.ini
+*.log
+
+# 模型权重：体积大，由 tools/fetch-models.ps1 下载，不入库（保留目录结构）
+models/**/*.onnx
+models/**/*.mnn
+models/**/*.pdiparams
+models/**/*.pdmodel
+models/**/inference.json
+!models/**/.gitkeep
+
+# ONNX Runtime 二进制：可再分发但有版权说明要求，由开发者手动放置
+/vendor/onnxruntime/**/*
+!/vendor/onnxruntime/**/
+!/vendor/onnxruntime/README.md
+
+# 本地测试图片可能含隐私（截图、聊天记录、证件等），禁止入库；保留目录结构和说明
+/test-data/**/*
+!/test-data/**/
+!/test-data/**/.gitkeep
+!/test-data/README.md
+
+# 本地基准结果原始数据；结论请整理进 docs/benchmark.md
+/bench-results/

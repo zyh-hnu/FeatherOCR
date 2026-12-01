@@ -1,0 +1,63 @@
+# 架构
+
+## 一句话
+
+`capture` 把屏幕像素抓进内存 → `engine` 识别成文本块 → `app` 展示并复制。全程进程内，图片不落地、不编码。
+
+## 模块与依赖方向
+
+```
+┌─────────────────────────── crates/app (可执行程序) ───────────────────────────┐
+│  快捷键  →  选区覆盖层  →  流程编排  →  结果弹窗  →  剪贴板                      │
+│  托盘常驻 · 单实例 · 配置持久化 · 中文字体加载                                   │
+└──────────────┬──────────────────────────────┬───────────────────────────────┘
+               │ Frame { w, h, stride, bgra }  │ Vec<TextBlock>
+┌──────────────▼──────────────┐   ┌────────────▼──────────────────────────────┐
+│ crates/capture              │   │ crates/engine                              │
+│ 多显示器 · DPI · 区域捕获     │   │ 预处理 → 检测 → 方向分类 → 识别 → 排版后处理  │
+│ (Win32 / windows 库)        │   │ (ONNX Runtime / ort 库, CPU 或 DirectML)   │
+└─────────────────────────────┘   └────────────────────────────────────────────┘
+
+旁路：
+  crates/bench         依赖 engine，命令行跑基准，不进发布包
+  crates/umi-bridge    依赖 engine，说 Umi-OCR 插件协议，阶段 1 过渡用
+```
+
+依赖只能向下，不能反向：`engine` 不知道界面的存在，`capture` 不知道 OCR 的存在。
+
+## 核心数据结构（规划，阶段 1/2 落实）
+
+```rust
+// capture 产出
+pub struct Frame { pub width: u32, pub height: u32, pub stride: u32, pub bgra: Vec<u8> }
+
+// engine 产出
+pub struct TextBlock { pub quad: [Point; 4], pub text: String, pub confidence: f32 }
+pub struct OcrResult { pub blocks: Vec<TextBlock>, pub text: String, pub elapsed_ms: f32 }
+```
+
+## 设计约束
+
+1. **图片不编码**：像素缓冲直达引擎，禁止出现 PNG/JPG 编码、base64、临时文件（`umi-bridge` 例外，那是协议要求）。
+2. **内存有上限**：模型空闲一段时间后卸载；限制 ORT 线程数（默认不超过物理核心数）；大屏截图分块处理时复用缓冲区。
+3. **界面不卡**：捕获在捕获线程、推理在工作线程、界面只做绘制；任何耗时操作不得在主线程同步等待。
+4. **unsafe 集中**：只在 `capture` 的 Win32 调用处使用，每个都带 SAFETY 注释；其余 crate `#![forbid(unsafe_code)]`。
+5. **中文可用**：egui 默认字体无 CJK，启动必须加载中文字体，否则全是方块。
+
+## 关键外部依赖
+
+| 依赖 | 版本 | 用途 | 备注 |
+|---|---|---|---|
+| ort | 2.0.0-rc.15 | ONNX Runtime 绑定 | 用 `load-dynamic` 运行时加载 dll，避免编译期依赖二进制；仍是候选版，API 可能变 |
+| eframe / egui | 0.37 | 界面 | |
+| windows | 0.62 | Win32 API | 屏幕捕获、DPI、多显示器 |
+| global-hotkey | 0.10 | 全局快捷键 | |
+| arboard | 3.7 | 剪贴板 | |
+
+版本统一在根 `Cargo.toml` 的 `[workspace.dependencies]` 管理。
+
+## 尚未决定
+
+- 执行提供者策略：固定 CPU / 固定 DirectML / 按图片尺寸自动选择 — 等阶段 0 数据
+- 结果弹窗是否支持逐块点击复制 — MVP 先做整段复制
+- 模型空闲卸载的时间阈值 — 等测出模型加载耗时后定
