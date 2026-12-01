@@ -1,16 +1,19 @@
 [package]
 name = "featherocr-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
 description = "OCR 核心：模型加载、预处理、检测/方向分类/识别、排版后处理"
 
 [dependencies]
 anyhow.workspace = true
-thiserror.workspace = true
 ort.workspace = true
-ndarray.workspace = true
-image.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+image.workspace = true
 criterion.workspace = true
 
 [[bench]]

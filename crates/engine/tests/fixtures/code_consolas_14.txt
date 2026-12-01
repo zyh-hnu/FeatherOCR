@@ -1,0 +1,3 @@
+fn main() { println!("hello, 世界"); }
+let x: Vec<u32> = (0..10).collect();
+if a > b { swap(a, b); }

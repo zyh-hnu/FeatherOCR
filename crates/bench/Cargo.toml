@@ -1,17 +1,23 @@
 [package]
 name = "featherocr-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
 description = "基准测试命令行：对比模型 / 执行提供者，输出耗时与内存"
 
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-ort.workspace = true
-ndarray.workspace = true
 image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies.windows]
+workspace = true
+features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"]
 
 [dependencies.featherocr-engine]
 path = "../engine"

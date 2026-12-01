@@ -4,21 +4,348 @@
 //! - 只接收内存中的图像像素（不做屏幕捕获、不读文件、不碰界面）
 //! - 只输出结构化的文本块列表（不写剪贴板、不出弹窗）
 //!
-//! 模块规划（阶段 1 实现）：
-//! - `session`：ONNX Runtime 会话管理（CPU / DirectML 选择、线程数、空闲卸载）
-//! - `preprocess`：检测/识别输入的缩放、归一化、张量构造
-//! - `det` / `cls` / `rec`：检测、文本行方向分类、识别三个阶段
-//! - `postprocess`：框过滤、去重、置信度阈值
-//! - `layout`：排版还原，移植自 Umi-OCR 的 `py_src/ocr/tbpu`（按阅读顺序合并、段落）
+//! 对外入口是 [`Engine`]：先 [`Engine::new`]（不加载模型，瞬间返回），再在需要时
+//! [`Engine::recognize_rgb`] / [`Engine::recognize_bgra`]（首次调用自动加载模型），
+//! 空闲时 [`Engine::unload`] 释放内存。
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+pub mod ccl;
+pub mod cls;
+pub mod ctc;
+pub mod det;
+pub mod geom;
+pub mod imgproc;
+pub mod layout;
+pub mod rec;
+pub mod session;
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use anyhow::Result;
+
+pub use det::DetParams;
+pub use rec::RecOptions;
+pub use session::{OptLevel, Provider, Runtime, SessionTuning};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// 识别出的一个文本块（原图坐标）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextBox {
+    /// 四个角：水平文本时依次为 左上、右上、右下、左下。
+    pub quad: [geom::Point; 4],
+    pub text: String,
+    pub confidence: f32,
+}
+
+/// 各阶段耗时（毫秒）。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Timing {
+    /// 是否在本次调用中加载了模型（此时 total 包含加载时间）。
+    pub loaded_models: bool,
+    pub load_ms: f32,
+    pub det_ms: f32,
+    pub cls_ms: f32,
+    pub rec_ms: f32,
+    /// 识别中的预处理（裁剪、缩放）耗时。
+    pub rec_pre_ms: f32,
+    /// 识别中的推理与解码耗时。
+    pub rec_infer_ms: f32,
+    pub post_ms: f32,
+    pub total_ms: f32,
+}
+
+/// 一次识别的完整结果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrResult {
+    /// 按阅读顺序排列。
+    pub boxes: Vec<TextBox>,
+    /// 所有文本按行拼接（每块一行）。
+    pub text: String,
+    pub timing: Timing,
+}
+
+/// 识别选项。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RecognizeOptions {
+    pub det: DetParams,
+    /// 是否启用文本行 180° 方向分类。
+    pub use_cls: bool,
+    pub rec: RecOptions,
+}
+
+/// 模型文件名。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelFiles {
+    pub det: String,
+    pub rec: String,
+    pub dict: String,
+    /// 方向分类模型；为 `None` 时不加载，`use_cls` 也不生效。
+    pub cls: Option<String>,
+}
+
+impl ModelFiles {
+    /// PP-OCRv5 mobile 中文模型（由 `tools/fetch-models.ps1` 下载）。
+    pub fn ppocrv5_mobile() -> Self {
+        Self {
+            det: "ch_PP-OCRv5_det_mobile.onnx".into(),
+            rec: "ch_PP-OCRv5_rec_mobile.onnx".into(),
+            dict: "ppocrv5_dict.txt".into(),
+            cls: Some("ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx".into()),
+        }
+    }
+
+    /// PP-OCRv4 mobile 中文模型（对比用）。
+    pub fn ppocrv4_mobile() -> Self {
+        Self {
+            det: "ch_PP-OCRv4_det_mobile.onnx".into(),
+            rec: "ch_PP-OCRv4_rec_mobile.onnx".into(),
+            dict: "ppocr_keys_v1.txt".into(),
+            cls: None,
+        }
+    }
+}
+
+/// 引擎配置。
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    /// 模型所在目录。
+    pub models_dir: PathBuf,
+    pub models: ModelFiles,
+    /// `onnxruntime.dll` 路径；`None` 表示由 `ORT_DYLIB_PATH` 或系统搜索路径决定。
+    pub ort_dll: Option<PathBuf>,
+    pub provider: Provider,
+    pub tuning: SessionTuning,
+}
+
+impl EngineConfig {
+    pub fn new(models_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            models_dir: models_dir.into(),
+            models: ModelFiles::ppocrv5_mobile(),
+            ort_dll: None,
+            provider: Provider::Cpu,
+            tuning: SessionTuning::default(),
+        }
+    }
+
+    pub fn model_path(&self, name: &str) -> PathBuf {
+        self.models_dir.join(name)
+    }
+}
+
+struct Loaded {
+    det: det::Detector,
+    rec: rec::Recognizer,
+    cls: Option<cls::Classifier>,
+}
+
+/// OCR 引擎。模型按需加载、可随时卸载。
+pub struct Engine {
+    config: EngineConfig,
+    /// 进程内常驻的 ORT 环境（首次加载模型时创建，之后不再释放）。
+    runtime: Option<Runtime>,
+    loaded: Option<Loaded>,
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("loaded", &self.is_loaded())
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl Engine {
+    /// 创建引擎，不加载任何模型。
+    pub fn new(config: EngineConfig) -> Self {
+        Self { config, runtime: None, loaded: None }
+    }
+
+    pub fn config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.loaded.is_some()
+    }
+
+    /// 加载模型（已加载时不做任何事）。
+    pub fn load(&mut self) -> Result<()> {
+        if self.loaded.is_some() {
+            return Ok(());
+        }
+        let cfg = &self.config;
+        // 先检查文件，再初始化运行时：模型缺失时给出明确错误，且不触碰 ONNX Runtime
+        let mut required = vec![&cfg.models.det, &cfg.models.rec, &cfg.models.dict];
+        required.extend(cfg.models.cls.iter());
+        for name in &required {
+            let path = cfg.model_path(name);
+            anyhow::ensure!(path.is_file(), "模型文件不存在：{}", path.display());
+        }
+        let runtime = match self.runtime.take() {
+            Some(r) => r,
+            None => Runtime::init(cfg.provider, cfg.ort_dll.as_deref(), cfg.tuning)?,
+        };
+        let det = det::Detector::new(runtime.load_model(&cfg.model_path(&cfg.models.det))?);
+        let rec = rec::Recognizer::new(
+            runtime.load_model(&cfg.model_path(&cfg.models.rec))?,
+            ctc::Decoder::from_dict_text(
+                &std::fs::read_to_string(cfg.model_path(&cfg.models.dict))
+                    .map_err(|e| anyhow::anyhow!("读取字典失败：{e}"))?,
+                true,
+            ),
+        );
+        let cls = match &cfg.models.cls {
+            Some(name) => Some(cls::Classifier::new(runtime.load_model(&cfg.model_path(name))?)),
+            None => None,
+        };
+        // ORT 环境进程内只能创建一次，必须常驻；它本身几乎不占内存
+        self.runtime = Some(runtime);
+        self.loaded = Some(Loaded { det, rec, cls });
+        Ok(())
+    }
+
+    /// 卸载模型，释放模型占用的内存。引擎可再次使用（下次识别时重新加载）。
+    /// ORT 环境与 dll 保留在进程内。
+    pub fn unload(&mut self) {
+        self.loaded = None;
+    }
+
+    /// 识别 Windows 屏幕捕获格式的 BGRA 图像。
+    pub fn recognize_bgra(
+        &mut self,
+        width: u32,
+        height: u32,
+        stride: u32,
+        bgra: &[u8],
+        opts: &RecognizeOptions,
+    ) -> Result<OcrResult> {
+        let rgb = imgproc::bgra_to_rgb(width, height, stride, bgra);
+        self.recognize_rgb(&rgb, opts)
+    }
+
+    /// 识别一张 RGB 图像。首次调用会加载模型。
+    pub fn recognize_rgb(
+        &mut self,
+        image: &imgproc::RgbImage,
+        opts: &RecognizeOptions,
+    ) -> Result<OcrResult> {
+        let t0 = Instant::now();
+        let loaded_models = self.loaded.is_none();
+        self.load()?;
+        let t1 = Instant::now();
+        let Some(l) = self.loaded.as_mut() else {
+            anyhow::bail!("模型加载后仍不可用");
+        };
+
+        let (dets, det_t) = l.det.run(image, &opts.det)?;
+        let rects: Vec<geom::RotatedRect> = dets.iter().map(|d| d.rect).collect();
+
+        let t2 = Instant::now();
+        let mut flip = vec![false; rects.len()];
+        if opts.use_cls
+            && let Some(cls) = l.cls.as_mut()
+        {
+            let crops: Vec<_> = rects
+                .iter()
+                .map(|r| {
+                    imgproc::crop_rotated(
+                        image,
+                        *r,
+                        r.width.ceil().clamp(1.0, 8192.0) as u32,
+                        r.height.ceil().clamp(1.0, 8192.0) as u32,
+                    )
+                })
+                .collect();
+            flip = cls.needs_flip(&crops)?;
+        }
+        let t3 = Instant::now();
+
+        let (lines, rec_t) = l.rec.recognize(image, &rects, &flip, &opts.rec)?;
+        let t4 = Instant::now();
+
+        let order = layout::reading_order(&rects);
+        let mut boxes: Vec<TextBox> = Vec::with_capacity(order.len());
+        let mut text = String::new();
+        for (n, &i) in order.iter().enumerate() {
+            let line = &lines[i];
+            boxes.push(TextBox {
+                quad: geom::rect_corners(rects[i]),
+                text: line.text.clone(),
+                confidence: line.confidence,
+            });
+            if n > 0 {
+                text.push('\n');
+            }
+            text.push_str(&line.text);
+        }
+        let t5 = Instant::now();
+        let ms = det::ms;
+        Ok(OcrResult {
+            boxes,
+            text,
+            timing: Timing {
+                loaded_models,
+                load_ms: ms(t0, t1),
+                det_ms: det_t.preprocess_ms + det_t.infer_ms + det_t.postprocess_ms,
+                cls_ms: ms(t2, t3),
+                rec_ms: ms(t3, t4),
+                rec_pre_ms: rec_t.preprocess_ms,
+                rec_infer_ms: rec_t.infer_ms,
+                post_ms: ms(t4, t5),
+                total_ms: ms(t0, t5),
+            },
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::path::Path;
+
     #[test]
-    fn workspace_links() {
-        assert!(!super::VERSION.is_empty());
+    fn engine_new_does_not_load() {
+        let mut e = Engine::new(EngineConfig::new("."));
+        assert!(!e.is_loaded(), "new 不应加载模型");
+        e.unload();
+        assert!(!e.is_loaded(), "未加载时 unload 是安全的空操作");
+    }
+
+    #[test]
+    fn load_fails_clearly_without_models() {
+        let mut e = Engine::new(EngineConfig::new("D:/__no_such_dir__"));
+        let err = e.load().expect_err("模型不存在时加载应失败");
+        assert!(
+            err.to_string().contains("onnxruntime") || err.to_string().contains("模型"),
+            "错误信息应说明原因：{err}"
+        );
+        assert!(!e.is_loaded());
+    }
+
+    #[test]
+    fn model_files_defaults() {
+        let m = ModelFiles::ppocrv5_mobile();
+        assert!(m.cls.is_some());
+        let cfg = EngineConfig::new("models/pp-ocrv5-mobile");
+        assert_eq!(
+            cfg.model_path(&m.det),
+            Path::new("models/pp-ocrv5-mobile").join("ch_PP-OCRv5_det_mobile.onnx")
+        );
+        assert_eq!(cfg.provider, Provider::Cpu, "默认 CPU");
+    }
+
+    #[test]
+    fn recognize_empty_image_errors() {
+        let mut e = Engine::new(EngineConfig::new("D:/__no_such_dir__"));
+        let img = imgproc::RgbImage { width: 0, height: 0, data: vec![] };
+        assert!(
+            e.recognize_rgb(&img, &RecognizeOptions::default()).is_err(),
+            "模型缺失或空图都应报错而非 panic"
+        );
     }
 }

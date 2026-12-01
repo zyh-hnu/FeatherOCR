@@ -1,5 +1,10 @@
 [package]
 name = "featherocr-capture"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
 description = "屏幕捕获：多显示器、DPI 感知、区域裁剪，输出 BGRA 像素缓冲"
 
 [dependencies]

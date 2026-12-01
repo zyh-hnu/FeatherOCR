@@ -7,7 +7,7 @@
 //!
 //! 注意：criterion 测的是耗时，内存占用需要由 `featherocr-bench` 单独测量。
 
-use criterion::{criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 
 fn placeholder(c: &mut Criterion) {
     c.bench_function("placeholder", |b| b.iter(|| 0));

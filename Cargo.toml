@@ -5,33 +5,37 @@ members = [
     "crates/capture",
     "crates/app",
     "crates/bench",
-    "crates/umi-bridge",
 ]
 
-# 统一管理第三方依赖版本（2026-11-30 按 crates.io 最新稳定版核对）。
-# 各 crate 一律写 `xxx.workspace = true`，不要各自写版本号。
+# 各 crate 一律用 `xxx.workspace = true` 继承这里的值，不要各自写。
 [workspace.package]
-version = "0.0.1"
-edition = "2021"
-rust-version = "1.85"
-license = "TODO"          # 待定：MIT / Apache-2.0，见 docs/decisions
-repository = "TODO"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"   # ort 2.0.0-rc.15 的最低要求
+license = "MIT"
 publish = false
 
+# 统一管理第三方依赖版本（2026-11-30 / 12-01 按 crates.io 核对）。
 [workspace.dependencies]
 # --- 界面 ---
-eframe = "0.37"
+eframe = { version = "0.37", default-features = false, features = [
+    "default_fonts", "glow", "wayland", "x11", "accesskit",
+] }
 egui = "0.37"
-egui_extras = "0.37"
 # --- 系统集成 ---
 global-hotkey = "0.10"   # 全局快捷键
+tray-icon = "0.27"       # 系统托盘
 arboard = "3.7"          # 剪贴板
-windows = "0.62"         # Win32：屏幕捕获 / 多显示器 / DPI
+dirs = "7.0"             # 配置目录
+windows = "0.62"         # Win32：屏幕捕获 / 多显示器 / DPI / 进程内存
 # --- 推理 ---
-ort = { version = "2.0.0-rc.15", features = ["load-dynamic"] }
-ndarray = "0.17"
+# load-dynamic：运行时加载 onnxruntime.dll，编译期不依赖二进制。
+# api-24：兼容 DirectML 版运行时 1.24（ort 默认要求 ≥1.31，本机的 DirectML dll 不满足）。
+ort = { version = "2.0.0-rc.15", default-features = false, features = [
+    "std", "ndarray", "tracing", "load-dynamic", "api-24", "directml",
+] }
 # --- 图像 ---
-image = "0.25"
+image = { version = "0.25", default-features = false, features = ["png"] }
 # --- 基础设施 ---
 anyhow = "1.0"
 thiserror = "2.0"

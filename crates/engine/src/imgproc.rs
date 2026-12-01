@@ -1,0 +1,454 @@
+//! 手写的小型图像操作（OCR 流水线热路径，刻意不依赖 OpenCV / image crate）。
+//!
+//! 图像格式：8 位 RGB，逐像素打包，行优先，无行填充。像素 (x, y) 的中心在 (x + 0.5, y + 0.5)。
+//! 坐标系为图像坐标：x 向右，y 向下。
+
+use crate::geom::RotatedRect;
+
+/// RGB8 打包图像。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RgbImage {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+impl RgbImage {
+    /// 用单一颜色创建图像。
+    pub fn new(width: u32, height: u32, rgb: [u8; 3]) -> Self {
+        Self {
+            width,
+            height,
+            data: rgb.iter().copied().cycle().take(width as usize * height as usize * 3).collect(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+}
+
+fn sample_bilinear(src: &RgbImage, x: f32, y: f32, out: &mut [u8; 3]) {
+    let (sw, sh) = (src.width as usize, src.height as usize);
+    let (px, py) = (x - 0.5, y - 0.5);
+    if px < -1e-4 || py < -1e-4 || px > sw as f32 - 1.0 + 1e-4 || py > sh as f32 - 1.0 + 1e-4 {
+        out.fill(0);
+        return;
+    }
+    let x0 = (px.max(0.0) as usize).min(sw - 1);
+    let y0 = (py.max(0.0) as usize).min(sh - 1);
+    let x1 = (x0 + 1).min(sw - 1);
+    let y1 = (y0 + 1).min(sh - 1);
+    let fx = (px - x0 as f32).clamp(0.0, 1.0);
+    let fy = (py - y0 as f32).clamp(0.0, 1.0);
+    for (c, o) in out.iter_mut().enumerate() {
+        let i00 = (y0 * sw + x0) * 3 + c;
+        let i10 = (y0 * sw + x1) * 3 + c;
+        let i01 = (y1 * sw + x0) * 3 + c;
+        let i11 = (y1 * sw + x1) * 3 + c;
+        let top = src.data[i00] as f32 * (1.0 - fx) + src.data[i10] as f32 * fx;
+        let bot = src.data[i01] as f32 * (1.0 - fx) + src.data[i11] as f32 * fx;
+        *o = (top * (1.0 - fy) + bot * fy + 0.5).clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// 把 Windows 屏幕捕获得到的 BGRA（32 位）缓冲转为 RGB。`stride` 为每行字节数（可大于 width*4）。
+pub fn bgra_to_rgb(width: u32, height: u32, stride: u32, bgra: &[u8]) -> RgbImage {
+    assert!(stride >= width * 4, "stride {stride} 必须 ≥ width*4 = {}", width * 4);
+    let w = width as usize;
+    let h = height as usize;
+    let need = if h > 0 { (h - 1) * stride as usize + w * 4 } else { 0 };
+    assert!(bgra.len() >= need, "bgra 长度 {} 不足，至少需要 {need}", bgra.len());
+    let mut data = vec![0u8; w * h * 3];
+    for y in 0..h {
+        let row = y * stride as usize;
+        let dst = y * w * 3;
+        for x in 0..w {
+            let s = row + x * 4;
+            data[dst + x * 3] = bgra[s + 2];
+            data[dst + x * 3 + 1] = bgra[s + 1];
+            data[dst + x * 3 + 2] = bgra[s];
+        }
+    }
+    RgbImage { width, height, data }
+}
+
+/// 双线性缩放，等价于 OpenCV `INTER_LINEAR`（半像素中心，边缘复制）。
+///
+/// 注意：缩小超过 2 倍时仍是普通双线性（有轻微走样），对本项目可接受；如需更高质量可换成面积滤波。
+/// 空输入返回空图像；目标尺寸必须 ≥ 1。
+pub fn resize_bilinear(src: &RgbImage, dst_width: u32, dst_height: u32) -> RgbImage {
+    assert!(dst_width >= 1 && dst_height >= 1, "目标尺寸必须 ≥ 1，实际 {dst_width}x{dst_height}");
+    let (sw, sh) = (src.width as usize, src.height as usize);
+    if sw == 0 || sh == 0 {
+        return RgbImage { width: 0, height: 0, data: Vec::new() };
+    }
+    let (dw, dh) = (dst_width as usize, dst_height as usize);
+    let mut out = RgbImage { width: dst_width, height: dst_height, data: vec![0u8; dw * dh * 3] };
+
+    let axis = |d: usize, s: usize, dst_len: usize| -> (usize, usize, f32) {
+        let sc = (d as f32 + 0.5) * s as f32 / dst_len as f32 - 0.5;
+        if sc <= 0.0 {
+            return (0, 1.min(s - 1), 0.0);
+        }
+        let i0 = (sc as usize).min(s - 1);
+        let fx = (sc - i0 as f32).clamp(0.0, 1.0);
+        (i0, (i0 + 1).min(s - 1), fx)
+    };
+    let xs: Vec<(usize, usize, f32)> = (0..dw).map(|d| axis(d, sw, dw)).collect();
+    let ys: Vec<(usize, usize, f32)> = (0..dh).map(|d| axis(d, sh, dh)).collect();
+
+    for (dy, &(y0, y1, fy)) in ys.iter().enumerate() {
+        let (ra, rb) = (y0 * sw * 3, y1 * sw * 3);
+        for (dx, &(x0, x1, fx)) in xs.iter().enumerate() {
+            let (ca, cb) = (x0 * 3, x1 * 3);
+            let o = (dy * dw + dx) * 3;
+            for c in 0..3 {
+                let top =
+                    src.data[ra + ca + c] as f32 * (1.0 - fx) + src.data[ra + cb + c] as f32 * fx;
+                let bot =
+                    src.data[rb + ca + c] as f32 * (1.0 - fx) + src.data[rb + cb + c] as f32 * fx;
+                out.data[o + c] = (top * (1.0 - fy) + bot * fy + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// 把 `rect` 区域的像素重采样到 `out_width × out_height`。
+///
+/// 输出像素 (u, v) 对应局部坐标 `((u+0.5) - W/2) * (rect.width / W)`、`((v+0.5) - H/2) * (rect.height / H)`，
+/// 经旋转变换到源图后双线性采样；落在源图外的地方为黑色。任何矩形都不会 panic。
+pub fn crop_rotated(
+    src: &RgbImage,
+    rect: RotatedRect,
+    out_width: u32,
+    out_height: u32,
+) -> RgbImage {
+    assert!(out_width >= 1 && out_height >= 1, "输出尺寸必须 ≥ 1");
+    let (ow, oh) = (out_width as usize, out_height as usize);
+    let mut out = RgbImage { width: out_width, height: out_height, data: vec![0u8; ow * oh * 3] };
+    if src.is_empty()
+        || !rect.center.x.is_finite()
+        || !rect.center.y.is_finite()
+        || !rect.angle.is_finite()
+    {
+        return out;
+    }
+    let (c, s) = (rect.angle.cos(), rect.angle.sin());
+    let (sx, sy) = (rect.width / ow as f32, rect.height / oh as f32);
+    let mut px = [0u8; 3];
+    for v in 0..oh {
+        let ly = (v as f32 + 0.5 - oh as f32 / 2.0) * sy;
+        for u in 0..ow {
+            let lx = (u as f32 + 0.5 - ow as f32 / 2.0) * sx;
+            let x = rect.center.x + lx * c - ly * s;
+            let y = rect.center.y + lx * s + ly * c;
+            sample_bilinear(src, x, y, &mut px);
+            let o = (v * ow + u) * 3;
+            out.data[o..o + 3].copy_from_slice(&px);
+        }
+    }
+    out
+}
+
+/// 旋转 180°（上下 + 左右翻转）。
+pub fn rotate180(src: &RgbImage) -> RgbImage {
+    let n = src.data.len();
+    let mut data = vec![0u8; n];
+    for i in 0..n / 3 {
+        data[i * 3..i * 3 + 3].copy_from_slice(&src.data[n - (i + 1) * 3..n - i * 3]);
+    }
+    RgbImage { width: src.width, height: src.height, data }
+}
+
+#[inline]
+fn normalize(v: u8, scale: f32, mean: f32, std: f32) -> f32 {
+    ((v as f32 * scale) - mean) / std
+}
+
+/// 转为平面 CHW 的 f32 张量：`out[c][y][x] = ((v * scale) - mean[c]) / std[c]`。长度 `3*W*H`。
+pub fn to_chw_normalized(src: &RgbImage, scale: f32, mean: [f32; 3], std: [f32; 3]) -> Vec<f32> {
+    let (w, h) = (src.width as usize, src.height as usize);
+    let plane = w * h;
+    let mut out = vec![0f32; plane * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 3;
+            let o = y * w + x;
+            out[o] = normalize(src.data[i], scale, mean[0], std[0]);
+            out[plane + o] = normalize(src.data[i + 1], scale, mean[1], std[1]);
+            out[plane * 2 + o] = normalize(src.data[i + 2], scale, mean[2], std[2]);
+        }
+    }
+    out
+}
+
+/// 同 [`to_chw_normalized`]，但每行宽度扩展到 `out_width`（≥ 源宽度），多出的列为 0.0
+/// （与 PaddleOCR 一致：先归一化再补零）。高度不变。
+pub fn to_chw_padded(
+    src: &RgbImage,
+    out_width: u32,
+    scale: f32,
+    mean: [f32; 3],
+    std: [f32; 3],
+) -> Vec<f32> {
+    assert!(out_width >= src.width, "out_width {out_width} 必须 ≥ 源宽度 {}", src.width);
+    let (h, w) = (src.height as usize, src.width as usize);
+    let ow = out_width as usize;
+    let mut out = vec![0f32; ow * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 3;
+            let o = y * ow + x;
+            out[o] = normalize(src.data[i], scale, mean[0], std[0]);
+            out[ow * h + o] = normalize(src.data[i + 1], scale, mean[1], std[1]);
+            out[2 * ow * h + o] = normalize(src.data[i + 2], scale, mean[2], std[2]);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::Point;
+    use std::f32::consts::FRAC_PI_2;
+
+    fn px(x: u32, y: u32, img: &RgbImage) -> [u8; 3] {
+        let i = ((y * img.width + x) * 3) as usize;
+        [img.data[i], img.data[i + 1], img.data[i + 2]]
+    }
+
+    /// 灰度图：像素 (x, y) 的值为 `f(x, y)`。
+    fn gray(w: u32, h: u32, mut f: impl FnMut(u32, u32) -> u8) -> RgbImage {
+        let mut img = RgbImage::new(w, h, [0, 0, 0]);
+        for y in 0..h {
+            for x in 0..w {
+                let v = f(x, y);
+                let i = ((y * w + x) * 3) as usize;
+                img.data[i..i + 3].fill(v);
+            }
+        }
+        img
+    }
+
+    fn rect(center: (f32, f32), width: f32, height: f32, angle: f32) -> RotatedRect {
+        RotatedRect { center: Point::new(center.0, center.1), width, height, angle }
+    }
+
+    #[test]
+    fn bgra_to_rgb_channel_order_and_stride() {
+        let bgra = [1, 2, 3, 255, 9, 9, 9, 9, 4, 5, 6, 255, 9, 9, 9, 9]; // 2 行，stride 8
+        let img = bgra_to_rgb(1, 2, 8, &bgra);
+        assert_eq!(px(0, 0, &img), [3, 2, 1], "BGRA 应转为 RGB");
+        assert_eq!(px(0, 1, &img), [6, 5, 4]);
+    }
+
+    #[test]
+    fn bgra_to_rgb_empty_and_invalid() {
+        assert!(bgra_to_rgb(0, 3, 0, &[]).is_empty());
+        assert!(bgra_to_rgb(3, 0, 12, &[]).is_empty());
+        let one = [1, 2, 3, 255];
+        assert_eq!(bgra_to_rgb(1, 1, 4, &one).data, vec![3, 2, 1]);
+    }
+
+    #[test]
+    #[should_panic(expected = "stride")]
+    fn bgra_to_rgb_bad_stride_panics() {
+        bgra_to_rgb(2, 1, 4, &[0; 8]);
+    }
+
+    #[test]
+    #[should_panic(expected = "不足")]
+    fn bgra_to_rgb_short_buffer_panics() {
+        bgra_to_rgb(2, 2, 8, &[0; 12]);
+    }
+
+    #[test]
+    fn resize_identity_returns_same_bytes() {
+        let img = gray(7, 5, |x, y| (x * 13 + y * 29) as u8);
+        assert_eq!(resize_bilinear(&img, 7, 5), img, "同尺寸缩放应原样返回");
+    }
+
+    #[test]
+    fn resize_upscale_2x2_to_4x4_hand_computed() {
+        // 左上 0，右上 64，左下 128，右下 192；sx: -0.25→0, 0.25, 0.75, 1.25→(x0=1,fx=0.25)
+        let img = gray(2, 2, |x, y| (x * 64 + y * 128) as u8);
+        let out = resize_bilinear(&img, 4, 4);
+        let expect = [0, 16, 48, 64, 32, 48, 80, 96, 96, 112, 144, 160, 128, 144, 176, 192];
+        let got: Vec<u8> = (0..16).map(|i| px(i % 4, i / 4, &out)[0]).collect();
+        assert_eq!(got, expect, "2x2 → 4x4 手算值不符");
+    }
+
+    #[test]
+    fn resize_downscale_4x4_to_2x2_is_block_average() {
+        let img = gray(4, 4, |x, y| (x * 10 + y * 40) as u8);
+        let out = resize_bilinear(&img, 2, 2);
+        assert_eq!(px(0, 0, &out)[0], 25, "左上块 (0+10+40+50)/4");
+        assert_eq!(px(1, 0, &out)[0], 45);
+        assert_eq!(px(0, 1, &out)[0], 105, "左下块 (80+90+120+130)/4");
+        assert_eq!(px(1, 1, &out)[0], 125, "右下块 (100+110+140+150)/4");
+    }
+
+    #[test]
+    fn resize_small_inputs() {
+        let one = gray(1, 1, |_, _| 77);
+        let out = resize_bilinear(&one, 3, 3);
+        assert_eq!(out.data, vec![77; 27], "单像素放大应全为该像素");
+        assert!(resize_bilinear(&one, 1, 1).data == one.data);
+        assert!(
+            resize_bilinear(&RgbImage { width: 0, height: 0, data: vec![] }, 3, 3).is_empty(),
+            "空输入返回空"
+        );
+        let row = gray(4, 1, |x, _| (x * 50) as u8);
+        assert_eq!(px(0, 0, &resize_bilinear(&row, 4, 1))[0], 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "目标尺寸")]
+    fn resize_zero_dimension_panics() {
+        resize_bilinear(&gray(2, 2, |_, _| 0), 0, 2);
+    }
+
+    #[test]
+    fn resize_random_identity() {
+        let mut s = 7u64;
+        let mut rnd = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (s >> 33) as u8
+        };
+        for _ in 0..10 {
+            let img = gray(13, 9, |_, _| rnd());
+            assert_eq!(resize_bilinear(&img, 13, 9), img);
+        }
+    }
+
+    #[test]
+    fn crop_rotated_axis_aligned_extracts_exact_pixels() {
+        let img = gray(20, 15, |x, y| (x * 7 + y * 11) as u8);
+        for (x0, y0, w, h) in [(3u32, 2u32, 5u32, 4u32), (0, 0, 20, 15), (11, 7, 9, 8)] {
+            let r = rect(
+                (x0 as f32 + w as f32 / 2.0, y0 as f32 + h as f32 / 2.0),
+                w as f32,
+                h as f32,
+                0.0,
+            );
+            let out = crop_rotated(&img, r, w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    assert_eq!(
+                        px(x, y, &out),
+                        px(x0 + x, y0 + y, &img),
+                        "区域 ({x0},{y0},{w},{h}) 内像素 ({x},{y}) 不符"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crop_rotated_90_degrees_maps_pixels() {
+        // 3x3 图，值 = x + 10y。矩形：中心 (1.5, 1.5)，宽 3 沿 +y 轴（angle = 90°），高 2 沿 -x 轴。
+        // 输出 (u, v)：lx = u + 0.5 - 1.5 = u - 1，ly = v + 0.5 - 1 = v - 0.5
+        //   世界 = (cx - ly, cy + lx) = (2 - v, u + 0.5) → 源像素 (x, y) = (2 - v, u)
+        let img = gray(3, 3, |x, y| (x + 10 * y) as u8);
+        let out = crop_rotated(&img, rect((1.5, 1.5), 3.0, 2.0, FRAC_PI_2), 3, 2);
+        for u in 0..3 {
+            for v in 0..2 {
+                assert_eq!(px(u, v, &out)[0], (2 - v + 10 * u) as u8, "输出 ({u},{v})");
+            }
+        }
+    }
+
+    #[test]
+    fn crop_rotated_out_of_bounds_is_black() {
+        let img = gray(4, 4, |_, _| 200);
+        let out = crop_rotated(&img, rect((100.0, 100.0), 3.0, 3.0, 0.0), 3, 3);
+        assert_eq!(out.data, vec![0; 27], "完全在源图外应为黑");
+        let out = crop_rotated(&img, rect((0.0, 2.0), 4.0, 2.0, 0.0), 4, 2);
+        assert_eq!(px(3, 1, &out)[0], 200, "部分在外：内部像素应正确");
+        assert_eq!(px(0, 1, &out)[0], 0, "部分在外：外部像素应为黑");
+        assert_eq!(
+            crop_rotated(&img, rect((f32::NAN, 0.0), 2.0, 2.0, 0.0), 2, 2).data,
+            vec![0; 12],
+            "NaN 中心应为黑"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "输出尺寸")]
+    fn crop_rotated_zero_size_panics() {
+        crop_rotated(&gray(2, 2, |_, _| 0), rect((1.0, 1.0), 2.0, 2.0, 0.0), 0, 1);
+    }
+
+    #[test]
+    fn rotate180_cases() {
+        let img = gray(2, 3, |x, y| (x + 2 * y + 1) as u8);
+        let out = rotate180(&img);
+        assert_eq!(px(0, 0, &out)[0], 6, "2x3 旋转 180°：左上 ← 原右下");
+        assert_eq!(px(1, 2, &out)[0], 1);
+        assert_eq!(rotate180(&out), img, "旋转两次还原");
+        assert_eq!(rotate180(&gray(1, 1, |_, _| 9)).data, vec![9; 3]);
+    }
+
+    #[test]
+    fn to_chw_normalized_layout_and_values() {
+        let img = RgbImage { width: 2, height: 1, data: vec![0, 51, 255, 255, 0, 102] };
+        let out = to_chw_normalized(&img, 1.0 / 255.0, [0.5; 3], [0.5; 3]);
+        let f = |v: u8| ((v as f32 / 255.0) - 0.5) / 0.5;
+        let expect = [f(0), f(255), f(51), f(0), f(255), f(102)];
+        for (a, b) in out.iter().zip(expect) {
+            assert!((a - b).abs() < 1e-5, "期望 {b}，实际 {a}");
+        }
+    }
+
+    #[test]
+    fn to_chw_padded_padding_is_zero() {
+        let img = RgbImage {
+            width: 2,
+            height: 2,
+            data: vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
+        };
+        let full = to_chw_padded(&img, 4, 1.0 / 255.0, [0.5; 3], [0.5; 3]);
+        assert_eq!(full.len(), 2 * 4 * 3, "长度应为 3 * H * out_width");
+        let plain = to_chw_normalized(&img, 1.0 / 255.0, [0.5; 3], [0.5; 3]);
+        for plane in 0..3 {
+            for y in 0..2 {
+                for x in 0..2 {
+                    assert!(
+                        (full[plane * 8 + y * 4 + x] - plain[plane * 4 + y * 2 + x]).abs() < 1e-6
+                    );
+                }
+                assert_eq!(full[plane * 8 + y * 4 + 2], 0.0, "补零列应为 0");
+                assert_eq!(full[plane * 8 + y * 4 + 3], 0.0);
+            }
+        }
+        assert_eq!(
+            to_chw_padded(&img, 2, 1.0 / 255.0, [0.5; 3], [0.5; 3]),
+            plain,
+            "不补零时应与 normalized 相同"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "必须 ≥ 源宽度")]
+    fn to_chw_padded_too_narrow_panics() {
+        to_chw_padded(&gray(3, 1, |_, _| 0), 2, 1.0, [0.0; 3], [1.0; 3]);
+    }
+
+    #[test]
+    #[ignore = "性能测试，仅在 release 下手动运行"]
+    fn imgproc_perf_full_hd() {
+        let img = gray(1920, 1080, |x, y| (x * 7 + y * 3) as u8);
+        let t = std::time::Instant::now();
+        let small = resize_bilinear(&img, 1280, 720);
+        let t_resize = t.elapsed();
+        let bgra: Vec<u8> = (0..1920 * 1080 * 4).map(|i| (i % 251) as u8).collect();
+        let t = std::time::Instant::now();
+        let rgb = bgra_to_rgb(1920, 1080, 1920 * 4, &bgra);
+        let t_bgra = t.elapsed();
+        eprintln!("resize 1080p→720p: {t_resize:?}, bgra_to_rgb 1080p: {t_bgra:?}");
+        assert!(!small.data.is_empty() && !rgb.data.is_empty());
+    }
+}

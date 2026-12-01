@@ -8,7 +8,7 @@
 //! 设计约束：
 //! - 捕获结果直接以像素缓冲交给 `featherocr-engine`，不经过 PNG 编码
 //! - 必须正确处理混合 DPI（不同显示器不同缩放比）和负坐标副屏
-
+//!
 //! 注意：Win32 调用需要 `unsafe`，本 crate 用 `deny` 而非 `forbid`；
 //! 所有 unsafe 代码集中在 `grab` / `overlay` 模块内并用 SAFETY 注释说明。
 

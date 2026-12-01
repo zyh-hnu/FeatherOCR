@@ -1,0 +1,2 @@
+深色模式下的文字识别测试
+cargo build --release  Finished in 3.42s
