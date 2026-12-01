@@ -36,6 +36,7 @@
 
 ## 待定事项
 
-- 项目许可证（MIT / Apache-2.0）— 注意 PP-OCR 模型为 Apache-2.0，需保留版权声明
+- ~~项目许可证（MIT / Apache-2.0）~~ → ✅ 已定 MIT（2026-12-01），见 [LICENSE](../LICENSE)；PP-OCR 模型为 Apache-2.0，随发行包分发时需保留其版权声明
+- git 身份为占位值（`zyh-hnu` / `zyh-hnu@users.noreply.github.com`），开源正式发布前请改成你的真实邮箱
 - 默认识别语言范围（中英 / 是否含日文、繁体）
 - 界面是否需要主题 / 深色模式
