@@ -33,3 +33,6 @@ models/**/inference.json
 
 # 本地基准结果原始数据；结论请整理进 docs/benchmark.md
 /bench-results/
+
+# 打包产物
+/dist/

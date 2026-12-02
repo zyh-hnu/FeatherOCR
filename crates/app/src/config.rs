@@ -16,6 +16,8 @@ pub struct Config {
     pub provider: String,
     /// 空闲多少秒后卸载模型（0 = 从不卸载）。
     pub idle_unload_secs: u64,
+    /// 中西文边界补空格（默认开，见 docs/decisions/0009-cjk-space-post.md）。
+    pub insert_cjk_spaces: bool,
     /// 结果弹窗是否显示各阶段耗时。
     pub show_timing: bool,
 }
@@ -27,6 +29,7 @@ impl Default for Config {
             auto_copy: true,
             provider: "cpu".into(),
             idle_unload_secs: 60,
+            insert_cjk_spaces: true,
             show_timing: false,
         }
     }
@@ -71,6 +74,7 @@ mod tests {
         assert!(c.auto_copy);
         assert_eq!(c.provider, "cpu");
         assert_eq!(c.idle_unload_secs, 60);
+        assert!(c.insert_cjk_spaces, "默认应开启中西文空格后处理");
     }
 
     #[test]

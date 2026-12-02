@@ -19,7 +19,7 @@
 
 ## 状态
 
-**阶段 2：原生界面 MVP 已完成（截图取字全流程可用）** — 见 [开发进度](docs/progress.md)。
+**阶段 2 完成 + 精度/易用性完善（截图取字全流程可用）** — 见 [开发进度](docs/progress.md)。
 
 运行（开发者）：
 
@@ -27,11 +27,19 @@
 cargo run --release -p featherocr-app
 ```
 
-托盘常驻后按 `Ctrl+Shift+F9`（可在 `%APPDATA%\FeatherOCR\config.json` 修改）框选文字，识别结果自动复制到剪贴板并弹窗显示，可选中/重新截图。
+托盘常驻后按 `Ctrl+Shift+F9`（设置页或 `%APPDATA%\FeatherOCR\config.json` 可改）框选文字，识别结果自动复制到剪贴板并弹窗显示，可选中/重新截图。托盘菜单提供截图/设置/退出；设置页可调快捷键、自动复制、推理设备、空闲卸载秒数、中西文空格后处理。
+
+打包发行（解压即用，约 28 MB，含模型）：
+
+```powershell
+powershell -File tools/package.ps1   # 产出 dist/FeatherOCR-<版本>-win64.zip 并解压验证
+```
+
+识别质量：10 张夹具（含 ClearType 渲染与双栏排版）模型测试全部通过，双栏按 GapTree 列主序阅读，中西文边界空格自动补齐——数据见 [基准测试](docs/benchmark.md)。
 
 MVP 范围：**只做截图取字**（全局快捷键 → 选区 → 识别 → 弹窗 → 复制）。批量、PDF、HTTP 接口不在 MVP 内。
 
-> ⚠️ MVP 刚完成：托盘 + 快捷键 + 选区 + 识别 + 复制可用；批量、PDF、HTTP 接口不在范围内。鼠标拖拽 / ESC 交互请在真实桌面确认（自动化环境无法注入按键）。
+> ⚠️ 鼠标拖拽 / ESC 交互请在真实桌面确认（自动化环境无法注入按键消息；覆盖层与主界面渲染均已截图验证）。
 
 ## 快速开始（开发者）
 

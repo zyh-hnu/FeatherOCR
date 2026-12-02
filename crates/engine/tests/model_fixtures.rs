@@ -41,6 +41,7 @@ fn engine() -> Engine {
 }
 
 /// 比较前折叠连续空白：模型常把多个空格合并为一个，这不算识别错误。
+/// 标准答案与模型输出都要折叠，否则 GT 中的双空格会把一次丢空格算成两次。
 fn normalize(s: &str) -> String {
     let mut out = String::new();
     let mut prev_space = false;
@@ -62,7 +63,7 @@ fn normalize(s: &str) -> String {
 fn check(name: &str, max_cer: f64) {
     let root = repo_root();
     let png = root.join("crates/engine/tests/fixtures").join(format!("{name}.png"));
-    let gt = ground_truth(&png);
+    let gt: Vec<String> = ground_truth(&png).into_iter().map(|g| normalize(&g)).collect();
     let img = load_rgb(&png);
     let mut engine = engine();
     let res = engine.recognize_rgb(&img, &RecognizeOptions::default()).expect("识别应成功");
@@ -117,6 +118,26 @@ fn model_small_text_12px() {
 #[ignore = "需要真实模型与 onnxruntime.dll"]
 fn model_dark_background() {
     check("dark_bg_15", 0.06);
+}
+
+#[test]
+#[ignore = "需要真实模型与 onnxruntime.dll"]
+fn model_two_column_layout() {
+    // GapTree 列主序：左栏三行 + 右栏三行，标准答案按此顺序
+    check("twocol_16", 0.06);
+}
+
+#[test]
+#[ignore = "需要真实模型与 onnxruntime.dll"]
+fn model_cleartype_ui_text() {
+    // 已知局限：模型会丢中文词之间的空格（如「已启用 版本」），阈值据此放宽
+    check("ui_cleartype_15", 0.10);
+}
+
+#[test]
+#[ignore = "需要真实模型与 onnxruntime.dll"]
+fn model_cleartype_small_text() {
+    check("small_cleartype_12", 0.12);
 }
 
 #[test]

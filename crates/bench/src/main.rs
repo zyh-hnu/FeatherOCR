@@ -70,6 +70,9 @@ struct Args {
     /// 启用文本行方向分类
     #[arg(long)]
     cls: bool,
+    /// 关闭中西文边界补空格（默认开启，用于对比）
+    #[arg(long)]
+    no_cjk_spaces: bool,
     /// 识别单行最大输入宽度（默认 1920）
     #[arg(long)]
     rec_max_width: Option<u32>,
@@ -329,6 +332,7 @@ fn main() -> Result<()> {
             ..DetParams::default()
         },
         use_cls: args.cls,
+        insert_cjk_spaces: !args.no_cjk_spaces,
         rec: RecOptions {
             max_width: args.rec_max_width.unwrap_or(RecOptions::default().max_width),
             batch_size: args.rec_batch.unwrap_or(RecOptions::default().batch_size),

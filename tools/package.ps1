@@ -1,0 +1,93 @@
+<#
+.SYNOPSIS
+    打包发行版：exe + onnxruntime.dll + 模型 → dist/FeatherOCR-<版本>-win64.zip
+.DESCRIPTION
+    产出布局（解压即用，无需安装）：
+        FeatherOCR/
+          featherocr-app.exe      主程序（托盘常驻）
+          onnxruntime.dll         CPU 版 ONNX Runtime（与 exe 同目录，程序会自动找到）
+          models/pp-ocrv5-mobile/ 检测 / 识别 / 方向分类模型 + 字典
+          LICENSE                 MIT（含模型 Apache-2.0 声明）
+          使用说明.txt
+    配置文件在 %APPDATA%\FeatherOCR\config.json，首次运行自动生成。
+    验证：解压到临时目录后运行 --bench，确认发行布局可完整识别。
+.EXAMPLE
+    powershell -File tools/package.ps1
+#>
+[CmdletBinding()]
+param(
+    [switch]$SkipVerify   # 跳过解压验证（快）
+)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+
+# ---- 版本号（workspace.package.version）----
+$version = (Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' |
+    Select-Object -First 1).Matches[0].Groups[1].Value
+$name = "FeatherOCR-$version-win64"
+$dist = Join-Path $root 'dist'
+$stage = Join-Path $dist $name
+$zip = Join-Path $dist "$name.zip"
+
+# ---- 前置检查 ----
+$exe = Join-Path $root 'target\release\featherocr-app.exe'
+$dll = Join-Path $root 'vendor\onnxruntime\cpu\onnxruntime.dll'
+$models = Join-Path $root 'models\pp-ocrv5-mobile'
+foreach ($p in @($exe, $dll)) {
+    if (-not (Test-Path $p)) { throw "缺少 $p —— 先 cargo build --release -p featherocr-app" }
+}
+foreach ($f in @(
+        'ch_PP-OCRv5_det_mobile.onnx', 'ch_PP-OCRv5_rec_mobile.onnx',
+        'ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx', 'ppocrv5_dict.txt')) {
+    if (-not (Test-Path (Join-Path $models $f))) {
+        throw "缺少模型文件 $f —— 先运行 powershell -File tools/fetch-models.ps1"
+    }
+}
+
+# ---- 组装 ----
+if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+New-Item -ItemType Directory -Force -Path (Join-Path $stage 'models') | Out-Null
+Copy-Item $exe $stage
+Copy-Item $dll $stage
+Copy-Item $models (Join-Path $stage 'models\pp-ocrv5-mobile') -Recurse
+Copy-Item (Join-Path $root 'LICENSE') $stage
+@(
+    "FeatherOCR v$version —— 截图取字（Windows x64）",
+    "",
+    "用法：双击 featherocr-app.exe，程序常驻系统托盘。",
+    "  - 默认快捷键 Ctrl+Shift+F9（被占用时自动回退 Ctrl+Alt+F9 / F9）",
+    "  - 托盘右键菜单：截图 / 设置 / 退出；双击托盘图标 = 截图",
+    "  - 框选文字 → 识别结果自动复制到剪贴板并弹窗显示",
+    "",
+    "配置：%APPDATA%\FeatherOCR\config.json（快捷键 / 自动复制 / 推理设备 / 空闲卸载秒数）",
+    "说明：模型来自 PaddleOCR（Apache-2.0），程序 MIT；详见 LICENSE。",
+    "日志：启动与识别耗时输出到 stderr，可用重定向查看。"
+) | Set-Content (Join-Path $stage '使用说明.txt') -Encoding UTF8
+
+# ---- 压缩（zip 内含顶层 FeatherOCR 文件夹，解压不会散落）----
+if (Test-Path $zip) { Remove-Item $zip -Force }
+Compress-Archive -Path $stage -DestinationPath $zip
+$zipSize = (Get-Item $zip).Length / 1MB
+Write-Host ("[ok] {0}  {1:N1} MB" -f $zip, $zipSize)
+Get-ChildItem $stage -Recurse -File |
+    ForEach-Object { Write-Host ("     {0,10:N0} B  {1}" -f $_.Length, $_.FullName.Substring($stage.Length + 1)) }
+
+# ---- 解压验证：发行布局能完整识别 ----
+if (-not $SkipVerify) {
+    $verify = Join-Path $env:TEMP "featherocr-verify-$version"
+    if (Test-Path $verify) { Remove-Item $verify -Recurse -Force }
+    Expand-Archive $zip $verify
+    Write-Host "`n[verify] 在 $verify 运行 --bench（发行布局 + 真实识别）…"
+    $benchOut = & (Join-Path $verify "$name\featherocr-app.exe") --bench 2>&1
+    $benchLine = $benchOut | Select-String -Pattern '^\{.*\}' | Select-Object -First 1
+    if (-not $benchLine) {
+        $benchOut | ForEach-Object { Write-Host "  $_" }
+        throw "打包验证失败：--bench 无输出"
+    }
+    Write-Host ("[verify] $benchLine")
+    $json = $benchLine.Line | ConvertFrom-Json
+    if ($json.warm_text_len -lt 1) { throw "打包验证失败：识别结果为空" }
+    Write-Host "[verify] 通过：发行包可正常识别（文本 $($json.warm_text_len) 字符）"
+    Remove-Item $verify -Recurse -Force
+}
+Write-Host "`n完成：$zip"

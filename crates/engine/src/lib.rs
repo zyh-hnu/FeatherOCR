@@ -17,6 +17,7 @@ pub mod det;
 pub mod geom;
 pub mod imgproc;
 pub mod layout;
+pub mod post;
 pub mod rec;
 pub mod session;
 
@@ -68,12 +69,28 @@ pub struct OcrResult {
 }
 
 /// 识别选项。
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+///
+/// `insert_cjk_spaces` 默认开启：模型常丢中西文边界的空格，实测开启后
+/// 夹具集平均 CER 从 0.066 降到 0.050（见 docs/decisions/0009）。
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RecognizeOptions {
     pub det: DetParams,
     /// 是否启用文本行 180° 方向分类。
     pub use_cls: bool,
     pub rec: RecOptions,
+    /// 是否在中西文边界补空格（见 `post` 模块）。
+    pub insert_cjk_spaces: bool,
+}
+
+impl Default for RecognizeOptions {
+    fn default() -> Self {
+        Self {
+            det: DetParams::default(),
+            use_cls: false,
+            rec: RecOptions::default(),
+            insert_cjk_spaces: true,
+        }
+    }
 }
 
 /// 模型文件名。
@@ -270,24 +287,29 @@ impl Engine {
 
         let order = layout::reading_order(&rects);
         let mut boxes: Vec<TextBox> = Vec::with_capacity(order.len());
-        let mut text = String::new();
+        let mut text_out = String::new();
         for (n, &i) in order.iter().enumerate() {
             let line = &lines[i];
+            let line_text = if opts.insert_cjk_spaces {
+                post::insert_cjk_ascii_spaces(&line.text)
+            } else {
+                line.text.clone()
+            };
             boxes.push(TextBox {
                 quad: geom::rect_corners(rects[i]),
-                text: line.text.clone(),
+                text: line_text.clone(),
                 confidence: line.confidence,
             });
             if n > 0 {
-                text.push('\n');
+                text_out.push('\n');
             }
-            text.push_str(&line.text);
+            text_out.push_str(&line_text);
         }
         let t5 = Instant::now();
         let ms = det::ms;
         Ok(OcrResult {
             boxes,
-            text,
+            text: text_out,
             timing: Timing {
                 loaded_models,
                 load_ms: ms(t0, t1),

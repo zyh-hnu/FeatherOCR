@@ -26,6 +26,7 @@ use worker::{WorkItem, WorkerEvent};
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 static MENU_CAPTURE: LazyLock<MenuId> = LazyLock::new(|| MenuId::from("capture"));
+static MENU_SETTINGS: LazyLock<MenuId> = LazyLock::new(|| MenuId::from("settings"));
 static MENU_QUIT: LazyLock<MenuId> = LazyLock::new(|| MenuId::from("quit"));
 
 fn main() {
@@ -79,8 +80,10 @@ fn tray_icon() -> Result<TrayIcon> {
 
     let menu = Menu::new();
     let capture = MenuItem::with_id(MENU_CAPTURE.clone(), "截图", true, None);
+    let settings = MenuItem::with_id(MENU_SETTINGS.clone(), "设置…", true, None);
     let quit = MenuItem::with_id(MENU_QUIT.clone(), "退出", true, None);
     menu.append(&capture).context("创建托盘菜单失败")?;
+    menu.append(&settings).context("创建托盘菜单失败")?;
     menu.append(&quit).context("创建托盘菜单失败")?;
 
     tray_icon::TrayIconBuilder::new()
@@ -98,6 +101,11 @@ enum Event {
     Unloaded,
 }
 
+enum View {
+    Result,
+    Settings,
+}
+
 struct App {
     config: Config,
     _tray: TrayIcon,
@@ -108,6 +116,9 @@ struct App {
     status: String,
     result: String,
     timing_text: String,
+    /// 模型 / dll 缺失等可操作错误的处理指引（显示在结果页顶部）。
+    error_hint: Option<String>,
+    view: View,
     selecting: bool,
     hotkey_at: Option<Instant>,
 }
@@ -162,7 +173,9 @@ impl App {
         // 托盘菜单/点击在 eframe 隐藏时通过轮询处理（logic 仍会Tick）。
         let startup_ms = START.elapsed().as_secs_f32() * 1000.0;
         eprintln!("FeatherOCR 托盘就绪：{startup_ms:.1} ms");
-        let status = format!("就绪 · 按 {} 截图", hotkey_text);
+        let status = format!("就绪 · 按 {hotkey_text} 截图");
+        // 托盘提示显示实际生效的快捷键（可能与配置不同：被占用时回退）
+        let _ = tray.set_tooltip(Some(format!("FeatherOCR · {hotkey_text} 截图")));
 
         Ok(Self {
             config,
@@ -174,6 +187,8 @@ impl App {
             status,
             result: String::new(),
             timing_text: String::new(),
+            error_hint: None,
+            view: View::Result,
             selecting: false,
             hotkey_at: None,
         })
@@ -248,6 +263,7 @@ impl App {
                     Err(err) => {
                         self.status = format!("识别失败：{err}");
                         self.result.clear();
+                        self.error_hint = error_hint(&err);
                     }
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -268,6 +284,41 @@ impl App {
             Err(err) => self.status = format!("复制失败：{err}"),
         }
     }
+
+    fn save_config(&mut self) {
+        if let Err(err) = self.config.save() {
+            self.status = format!("保存配置失败：{err}");
+        }
+    }
+}
+
+/// 识别失败时给出可操作的处理指引；无法归类时返回 `None`。
+fn error_hint(err: &anyhow::Error) -> Option<String> {
+    let msg = format!("{err:#}");
+    if msg.contains("模型文件不存在") {
+        Some(
+            "模型文件缺失。请在仓库根目录运行：\n\
+             powershell -File tools/fetch-models.ps1\n\
+             下载 PP-OCRv5 mobile 模型（约 22 MB，含 SHA256 校验）后重试。"
+                .into(),
+        )
+    } else if msg.contains("找不到 models/pp-ocrv5-mobile") {
+        Some(
+            "找不到模型目录。请确认程序从仓库根目录启动，或参考 docs/dev-setup.md \
+             运行 tools/fetch-models.ps1 下载模型。"
+                .into(),
+        )
+    } else if msg.contains("onnxruntime") {
+        Some(
+            "ONNX Runtime 加载失败。请把对应版本的 onnxruntime.dll 放到：\n\
+             vendor/onnxruntime/cpu/      （CPU 模式）\n\
+             vendor/onnxruntime/directml/ （DirectML 模式，还需 DirectML.dll）\n\
+             详见 docs/dev-setup.md 第 3 节。"
+                .into(),
+        )
+    } else {
+        None
+    }
 }
 
 impl eframe::App for App {
@@ -278,6 +329,9 @@ impl eframe::App for App {
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             if event.id == *MENU_CAPTURE {
                 self.start_selection(ctx);
+            } else if event.id == *MENU_SETTINGS {
+                self.view = View::Settings;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             } else if event.id == *MENU_QUIT {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -299,41 +353,162 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("FeatherOCR");
-                ui.label(&self.status);
+                let result_selected = matches!(self.view, View::Result);
+                if ui.selectable_label(result_selected, "识别结果").clicked() {
+                    self.view = View::Result;
+                }
+                if ui.selectable_label(!result_selected, "设置").clicked() {
+                    self.view = View::Settings;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("✕ 隐藏").clicked() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    }
+                });
             });
             ui.separator();
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                let mut text = self.result.clone();
-                ui.add(
-                    egui::TextEdit::multiline(&mut text)
-                        .desired_rows(12)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("识别结果会显示在这里，可选中复制"),
-                );
-                self.result = text;
-            });
+            ui.label(&self.status);
             ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("复制").clicked() {
-                    self.copy();
-                }
-                if ui.button("重新截图").clicked() {
-                    self.start_selection(ui.ctx());
-                }
-                if ui.button("关闭").clicked() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                }
-            });
-            if self.config.show_timing {
-                ui.label(&self.timing_text);
-            } else {
-                ui.label(egui::RichText::new(&self.timing_text).weak().small());
+            match self.view {
+                View::Result => self.ui_result(ui),
+                View::Settings => self.ui_settings(ui),
             }
         });
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = self.config.save();
+    }
+}
+
+impl App {
+    fn ui_result(&mut self, ui: &mut egui::Ui) {
+        if let Some(hint) = &self.error_hint {
+            egui::Frame::group(ui.style())
+                .fill(egui::Color32::from_rgb(60, 30, 20))
+                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(200, 90, 40)))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(egui::RichText::new("⚠ 无法识别").strong());
+                    ui.label(egui::RichText::new(hint.clone()).color(egui::Color32::LIGHT_YELLOW));
+                });
+            ui.separator();
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let mut text = self.result.clone();
+            ui.add(
+                egui::TextEdit::multiline(&mut text)
+                    .desired_rows(12)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("识别结果会显示在这里，可选中复制"),
+            );
+            self.result = text;
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("复制全部").clicked() {
+                self.copy();
+            }
+            if ui.button("重新截图").clicked() {
+                self.error_hint = None;
+                self.view = View::Result;
+                self.start_selection(ui.ctx());
+            }
+        });
+        if self.config.show_timing {
+            ui.label(&self.timing_text);
+        } else {
+            ui.label(egui::RichText::new(&self.timing_text).weak().small());
+        }
+    }
+
+    fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+
+            // ---- 快捷键 ----
+            ui.label(egui::RichText::new("全局快捷键").strong());
+            let mut hotkey = self.config.hotkey.clone();
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut hotkey).desired_width(160.0));
+                if ui.button("恢复默认").clicked() {
+                    hotkey = Config::default().hotkey;
+                }
+            });
+            if hotkey != self.config.hotkey {
+                self.config.hotkey = hotkey;
+                self.save_config();
+                self.status = "快捷键已保存，重启应用后生效".into();
+            }
+            ui.label(
+                egui::RichText::new(
+                    "格式如 Ctrl+Alt+A；被占用时依次回退 Ctrl+Alt+F9 / F9。重启后生效。",
+                )
+                .weak()
+                .small(),
+            );
+
+            ui.separator();
+
+            // ---- 行为开关 ----
+            let mut auto_copy = self.config.auto_copy;
+            if ui.checkbox(&mut auto_copy, "识别完成后自动复制到剪贴板").changed() {
+                self.config.auto_copy = auto_copy;
+                self.save_config();
+                self.status = "已保存".into();
+            }
+
+            let mut show_timing = self.config.show_timing;
+            if ui.checkbox(&mut show_timing, "结果页显示各阶段耗时").changed() {
+                self.config.show_timing = show_timing;
+                self.save_config();
+                self.status = "已保存".into();
+            }
+
+            let mut cjk = self.config.insert_cjk_spaces;
+            if ui.checkbox(&mut cjk, "中西文边界补空格（推荐）").changed() {
+                self.config.insert_cjk_spaces = cjk;
+                self.save_config();
+                self.status = "已保存，重启应用后生效".into();
+            }
+
+            ui.separator();
+
+            // ---- 推理设备 ----
+            ui.label(egui::RichText::new("推理设备").strong());
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.config.provider, "cpu".into(), "CPU（默认）");
+                ui.selectable_value(
+                    &mut self.config.provider,
+                    "directml".into(),
+                    "DirectML（高速）",
+                );
+            });
+            ui.label(
+                egui::RichText::new(
+                    "DirectML 需要额外放置 dll，内存约 2–4 倍，见 docs/benchmark.md。重启后生效。",
+                )
+                .weak()
+                .small(),
+            );
+
+            ui.separator();
+
+            // ---- 空闲卸载 ----
+            ui.label(egui::RichText::new("空闲卸载模型（秒，0 = 从不）").strong());
+            let mut idle = self.config.idle_unload_secs as f32;
+            if ui.add(egui::Slider::new(&mut idle, 0.0..=600.0).integer()).changed() {
+                self.config.idle_unload_secs = idle as u64;
+                self.save_config();
+                self.status = "已保存，重启应用后生效".into();
+            }
+            ui.label(
+                egui::RichText::new("卸载后常驻内存约 39 MB；再次识别会多花约 0.4 s 重载模型。")
+                    .weak()
+                    .small(),
+            );
+        });
     }
 }
 
@@ -345,11 +520,13 @@ fn run() -> Result<()> {
     }
 
     let config = Config::load().unwrap_or_default();
+    // 调试：设置 FEATHEROCR_SHOW_ON_START=1 启动即显示主窗口（正常启动隐藏到托盘）
+    let show_on_start = std::env::var_os("FEATHEROCR_SHOW_ON_START").is_some();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("FeatherOCR")
-            .with_visible(false)
-            .with_inner_size([560.0, 420.0])
+            .with_visible(show_on_start)
+            .with_inner_size([560.0, 460.0])
             .with_resizable(true)
             .with_always_on_top(),
         ..Default::default()

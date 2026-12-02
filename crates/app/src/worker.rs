@@ -60,7 +60,16 @@ fn build_config(config: &Config) -> anyhow::Result<EngineConfig> {
     } else {
         "vendor/onnxruntime/cpu"
     };
+    // 开发布局：vendor/onnxruntime/{cpu,directml}/onnxruntime.dll；
+    // 发行包布局：dll 与 exe 同目录（tools/package.ps1 产出的 zip 即此布局）。
     let ort_dll = find_dir(dll_dir).map(|dir| dir.join("onnxruntime.dll"));
+    let ort_dll = match ort_dll {
+        Some(p) => Some(p),
+        None => std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("onnxruntime.dll")))
+            .filter(|p| p.is_file()),
+    };
 
     let mut engine = EngineConfig::new(models_dir);
     engine.models = ModelFiles::ppocrv5_mobile();
@@ -73,17 +82,19 @@ fn build_config(config: &Config) -> anyhow::Result<EngineConfig> {
 pub fn spawn(config: &Config, tx: Sender<WorkerEvent>) -> anyhow::Result<Sender<WorkItem>> {
     let engine_config = build_config(config)?;
     let idle = config.idle_unload_secs;
+    let insert_cjk_spaces = config.insert_cjk_spaces;
     let (task_tx, task_rx): (Sender<WorkItem>, Receiver<WorkItem>) = std::sync::mpsc::channel();
 
     std::thread::Builder::new()
         .name("featherocr-engine".into())
-        .spawn(move || run(engine_config, idle, task_rx, tx))?;
+        .spawn(move || run(engine_config, idle, insert_cjk_spaces, task_rx, tx))?;
     Ok(task_tx)
 }
 
 fn run(
     engine_config: EngineConfig,
     idle_secs: u64,
+    insert_cjk_spaces: bool,
     rx: Receiver<WorkItem>,
     tx: Sender<WorkerEvent>,
 ) {
@@ -93,12 +104,13 @@ fn run(
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(item) => {
                 last_work = Some(Instant::now());
+                let opts = RecognizeOptions { insert_cjk_spaces, ..RecognizeOptions::default() };
                 let result = engine.recognize_bgra(
                     item.frame.width,
                     item.frame.height,
                     item.frame.stride,
                     &item.frame.bgra,
-                    &RecognizeOptions::default(),
+                    &opts,
                 );
                 let end_to_end_ms = item.hotkey_at.elapsed().as_secs_f32() * 1000.0;
                 if tx.send(WorkerEvent::Recognized { result, end_to_end_ms }).is_err() {
