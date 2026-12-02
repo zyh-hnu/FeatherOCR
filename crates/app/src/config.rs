@@ -25,7 +25,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            hotkey: "Ctrl+Shift+F9".into(),
+            hotkey: "Ctrl+Alt+S".into(),
             auto_copy: true,
             provider: "cpu".into(),
             idle_unload_secs: 60,
@@ -70,7 +70,7 @@ mod tests {
     #[test]
     fn default_config_is_reasonable() {
         let c = Config::default();
-        assert_eq!(c.hotkey, "Ctrl+Shift+F9");
+        assert_eq!(c.hotkey, "Ctrl+Alt+S");
         assert!(c.auto_copy);
         assert_eq!(c.provider, "cpu");
         assert_eq!(c.idle_unload_secs, 60);

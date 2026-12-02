@@ -55,7 +55,7 @@ Copy-Item (Join-Path $root 'LICENSE') $stage
     "FeatherOCR v$version —— 截图取字（Windows x64）",
     "",
     "用法：双击 featherocr-app.exe，程序常驻系统托盘。",
-    "  - 默认快捷键 Ctrl+Shift+F9（被占用时自动回退 Ctrl+Alt+F9 / F9）",
+    "  - 默认快捷键 Ctrl+Alt+S（被占用时自动回退 Ctrl+Alt+F9 / F9）",
     "  - 托盘右键菜单：截图 / 设置 / 退出；双击托盘图标 = 截图",
     "  - 框选文字 → 识别结果自动复制到剪贴板并弹窗显示",
     "",

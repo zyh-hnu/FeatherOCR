@@ -25,7 +25,7 @@ mod selection;
 
 pub use grab::{Frame, grab_region, grab_virtual_desktop};
 pub use monitor::{MonitorInfo, ensure_dpi_aware, list_monitors, virtual_desktop_rect};
-pub use selection::capture_selection;
+pub use selection::{capture_selection, debug_set_selection};
 
 #[cfg(test)]
 mod tests {

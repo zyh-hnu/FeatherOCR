@@ -19,9 +19,9 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleBitmap,
     CreateCompatibleDC, CreateDCW, CreatePen, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, EndPaint, GetDIBits, GetStockObject, HBITMAP, HBRUSH, HDC, HGDIOBJ,
-    InvalidateRect, PAINTSTRUCT, PATCOPY, PatBlt, Rectangle, SRCAND, SRCCOPY, ScreenToClient,
-    SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT, TextOutW,
-    WHITE_BRUSH,
+    InvalidateRect, NULL_BRUSH, PAINTSTRUCT, PATCOPY, PatBlt, Rectangle, SRCAND, SRCCOPY,
+    ScreenToClient, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt,
+    TRANSPARENT, TextOutW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -30,9 +30,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, MSG,
     PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassExW, SW_SHOW, SetForegroundWindow,
-    ShowWindow, TranslateMessage, UnregisterClassW, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    ShowWindow, TranslateMessage, UnregisterClassW, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
@@ -46,6 +46,8 @@ struct Overlay {
     mem_dc: HDC,
     frozen: HBITMAP,
     dim_dc: HDC,
+    /// 全帧合成缓冲（双缓冲防闪）：每帧先在缓冲里画完，再一次上屏。
+    buf_dc: HDC,
     /// 窗口客户区宽高 = 虚拟桌面宽高（物理像素）。
     width: i32,
     height: i32,
@@ -59,6 +61,14 @@ struct Overlay {
 
 thread_local! {
     static OVERLAY: RefCell<Option<Overlay>> = const { RefCell::new(None) };
+    /// 调试用：预置选区（仅供 examples/select.rs 可视化验证渲染效果）。
+    static PENDING_SELECTION: RefCell<Option<(i32, i32, i32, i32)>> = const { RefCell::new(None) };
+}
+
+/// 调试用：预置一个选区矩形（客户区坐标），下一轮消息循环生效并重绘。
+/// 供 `cargo run -p featherocr-capture --example select -- --demo` 可视化验证。
+pub fn debug_set_selection(rect: (i32, i32, i32, i32)) {
+    PENDING_SELECTION.with(|p| *p.borrow_mut() = Some(rect));
 }
 
 fn cursor(hwnd: HWND) -> (i32, i32) {
@@ -87,6 +97,8 @@ fn invalidate() {
     });
 }
 
+/// 合成一帧并上屏。**双缓冲**：全帧先在 `buf_dc` 里画完（冻结→压暗→选区复原
+/// →边框/标签/放大镜），再一次 BitBlt 到窗口——屏幕上永远看不到中间态，不闪。
 fn paint() {
     OVERLAY.with(|cell| {
         let mut binding = cell.borrow_mut();
@@ -99,51 +111,65 @@ fn paint() {
         }
 
         unsafe {
-            // 1) 冻结画面（不透明）：窗口客户区与虚拟桌面 1:1 对应。
-            let _ = BitBlt(hdc, 0, 0, state.width, state.height, Some(state.mem_dc), 0, 0, SRCCOPY);
+            let b = state.buf_dc;
+            let (w, h) = (state.width, state.height);
 
-            // 2) 选区外压暗：预生成的整屏深灰位图，用 SRCAND 把通道压到 ~38%。
-            let _ = BitBlt(hdc, 0, 0, state.width, state.height, Some(state.dim_dc), 0, 0, SRCAND);
+            // 1) 冻结画面打底：窗口客户区与虚拟桌面 1:1 对应。
+            let _ = BitBlt(b, 0, 0, w, h, Some(state.mem_dc), 0, 0, SRCCOPY);
+            // 2) 整屏压暗：预生成的深灰位图 SRCAND，把通道压到 ~38%。
+            let _ = BitBlt(b, 0, 0, w, h, Some(state.dim_dc), 0, 0, SRCAND);
 
+            // 3) 选区内复原为原始亮度（选区内亮、选区外暗的关键）。
             if let Some(start) = state.start {
-                let (l, t, r, b) = normalized(start, state.current);
-                let w = (r - l).max(1);
-                let h = (b - t).max(1);
-                // 3) 把选区内的原始画面贴回来（恢复亮度）。
-                let _ = BitBlt(hdc, l, t, w, h, Some(state.mem_dc), l, t, SRCCOPY);
+                let (l, t, r, bt) = normalized(start, state.current);
+                let sw = (r - l).max(1);
+                let sh = (bt - t).max(1);
+                let _ = BitBlt(b, l, t, sw, sh, Some(state.mem_dc), l, t, SRCCOPY);
 
-                // 4) 白色细边框 + 尺寸标签。
+                // 4) 边框：**空画刷**（GDI Rectangle 会用当前画刷填充矩形内部，
+                //    默认白刷子会把选区内容整个涂掉）+ 2px 青色边框，清晰不糊内容。
+                let null_brush = GetStockObject(NULL_BRUSH);
+                let old_brush = SelectObject(b, null_brush);
                 let pen =
-                    CreatePen(windows::Win32::Graphics::Gdi::PS_SOLID, 1, COLORREF(0x00FF_FFFF));
-                let old_pen = SelectObject(hdc, pen.into());
-                let _ = Rectangle(hdc, l, t, r, b);
-                SelectObject(hdc, old_pen);
+                    CreatePen(windows::Win32::Graphics::Gdi::PS_SOLID, 2, COLORREF(0x00_FFFF_00)); // 青色
+                let old_pen = SelectObject(b, pen.into());
+                let _ = Rectangle(b, l, t, r, bt);
+                SelectObject(b, old_pen);
                 let _ = DeleteObject(pen.into());
+                SelectObject(b, old_brush);
 
-                SetBkMode(hdc, TRANSPARENT);
-                SetTextColor(hdc, COLORREF(0x00FF_FFFF));
-                let label = format!("{} × {}", w, h);
+                // 5) 尺寸标签：白字 + 黑色阴影，任何背景上都可读。
+                SetBkMode(b, TRANSPARENT);
+                let label = format!("{} × {}", sw, sh);
                 let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
-                let _ = TextOutW(hdc, l + 4, t + 4, &wide);
+                let (tx, ty) = (l + 6, t + 6);
+                SetTextColor(b, COLORREF(0x0000_0000));
+                let _ = TextOutW(b, tx + 1, ty + 1, &wide);
+                SetTextColor(b, COLORREF(0x00FF_FFFF));
+                let _ = TextOutW(b, tx, ty, &wide);
             }
 
-            // 5) 光标附近 8× 放大镜（16×16 物理像素 → 128×128）。
+            // 6) 光标附近 8× 放大镜（16×16 物理像素 → 128×128）。
             let (cx, cy) = state.current;
             let half = 8;
-            let sx = (cx - half).clamp(0, (state.width - 16).max(0));
-            let sy = (cy - half).clamp(0, (state.height - 16).max(0));
+            let sx = (cx - half).clamp(0, (w - 16).max(0));
+            let sy = (cy - half).clamp(0, (h - 16).max(0));
             let zoom = 128;
-            let dx = (cx + 20).clamp(0, (state.width - zoom).max(0));
-            let dy = (cy + 20).clamp(0, (state.height - zoom).max(0));
-            let _ = SetStretchBltMode(hdc, windows::Win32::Graphics::Gdi::COLORONCOLOR);
-            let _ =
-                StretchBlt(hdc, dx, dy, zoom, zoom, Some(state.mem_dc), sx, sy, 16, 16, SRCCOPY);
+            let dx = (cx + 20).clamp(0, (w - zoom).max(0));
+            let dy = (cy + 20).clamp(0, (h - zoom).max(0));
+            let _ = SetStretchBltMode(b, windows::Win32::Graphics::Gdi::COLORONCOLOR);
+            let _ = StretchBlt(b, dx, dy, zoom, zoom, Some(state.mem_dc), sx, sy, 16, 16, SRCCOPY);
             let pen = CreatePen(windows::Win32::Graphics::Gdi::PS_SOLID, 2, COLORREF(0x00FF_FFFF));
-            let old_pen = SelectObject(hdc, pen.into());
-            let _ = Rectangle(hdc, dx, dy, dx + zoom, dy + zoom);
-            SelectObject(hdc, old_pen);
+            let null_brush = GetStockObject(NULL_BRUSH);
+            let old_brush = SelectObject(b, null_brush);
+            let old_pen = SelectObject(b, pen.into());
+            let _ = Rectangle(b, dx, dy, dx + zoom, dy + zoom);
+            SelectObject(b, old_pen);
             let _ = DeleteObject(pen.into());
+            SelectObject(b, old_brush);
 
+            // 7) 一次性上屏（唯一一次屏幕写入）。
+            let _ = BitBlt(hdc, 0, 0, w, h, Some(b), 0, 0, SRCCOPY);
             let _ = EndPaint(state.hwnd, &ps);
         }
     });
@@ -156,6 +182,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             paint();
             LRESULT(0)
         }
+        // 不擦背景：整帧由 paint() 全量覆盖，擦一次白底就闪一次白
+        WM_ERASEBKGND => LRESULT(1),
         WM_LBUTTONDOWN => {
             OVERLAY.with(|cell| {
                 if let Some(state) = cell.borrow_mut().as_mut() {
@@ -330,6 +358,17 @@ pub fn capture_selection() -> Result<Option<Frame>> {
             SelectObject(dim_dc, old_brush);
             let _ = DeleteObject(gray.into());
 
+            // 全帧合成缓冲（双缓冲防闪）：整帧在内存里画完再一次上屏。
+            let buf = CreateCompatibleBitmap(screen_dc, width, height);
+            let buf_dc = CreateCompatibleDC(Some(screen_dc));
+            if buf.is_invalid() || buf_dc.is_invalid() {
+                bail!("创建合成缓冲失败");
+            }
+            res.buf = Some(buf);
+            res.buf_dc = Some(buf_dc);
+            let old_buf = SelectObject(buf_dc, buf.into());
+            res.old_buf = Some(old_buf);
+
             let class_name = w!("FeatherOCR.SelectionOverlay");
             let instance = GetModuleHandleW(None).unwrap_or_default();
             let wc = WNDCLASSEXW {
@@ -337,7 +376,8 @@ pub fn capture_selection() -> Result<Option<Frame>> {
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(wndproc),
                 hInstance: instance.into(),
-                hbrBackground: HBRUSH(GetStockObject(WHITE_BRUSH).0),
+                // 背景刷必须为空：整帧由 paint() 覆盖，类背景擦一次就白闪一次
+                hbrBackground: HBRUSH(GetStockObject(NULL_BRUSH).0),
                 lpszClassName: class_name,
                 ..Default::default()
             };
@@ -369,6 +409,7 @@ pub fn capture_selection() -> Result<Option<Frame>> {
                     mem_dc,
                     frozen,
                     dim_dc,
+                    buf_dc,
                     width,
                     height,
                     origin: (vx, vy),
@@ -448,6 +489,19 @@ pub fn capture_selection() -> Result<Option<Frame>> {
                 prev_enter = enter;
                 prev_lbutton = lbutton;
 
+                // 调试钩子：预置选区（examples/select --demo 可视化验证渲染）
+                PENDING_SELECTION.with(|p| {
+                    if let Some((l, t, r, b)) = p.take() {
+                        OVERLAY.with(|cell| {
+                            if let Some(state) = cell.borrow_mut().as_mut() {
+                                state.start = Some((l, t));
+                                state.current = (r, b);
+                            }
+                        });
+                        invalidate();
+                    }
+                });
+
                 let (done, cancelled) = OVERLAY.with(|cell| {
                     cell.borrow().as_ref().map(|s| (s.done, s.cancelled)).unwrap_or((false, false))
                 });
@@ -492,6 +546,9 @@ struct SelectionGuard {
     dim_dc: Option<HDC>,
     old_dim: Option<HGDIOBJ>,
     dim_bitmap: Option<HBITMAP>,
+    buf_dc: Option<HDC>,
+    old_buf: Option<HGDIOBJ>,
+    buf: Option<HBITMAP>,
     hwnd: Option<HWND>,
     /// 已成功注册的窗口类对应的模块实例（注销类时必须传入同一实例）。
     class: Option<HINSTANCE>,
@@ -511,6 +568,15 @@ impl Drop for SelectionGuard {
             }
             if let Some(inst) = self.class.take() {
                 let _ = UnregisterClassW(w!("FeatherOCR.SelectionOverlay"), Some(inst));
+            }
+            if let Some(dc) = self.buf_dc.take() {
+                if let Some(old) = self.old_buf.take() {
+                    let _ = SelectObject(dc, old);
+                }
+                let _ = DeleteDC(dc);
+            }
+            if let Some(b) = self.buf.take() {
+                let _ = DeleteObject(b.into());
             }
             if let Some(dc) = self.dim_dc.take() {
                 if let Some(old) = self.old_dim.take() {

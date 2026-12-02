@@ -30,7 +30,7 @@ pub fn spawn(configured: &str, tx: Sender<()>) -> Result<Option<String>> {
             return;
         };
         let mut candidates = vec![configured];
-        candidates.extend(["Ctrl+Shift+F9", "Ctrl+Alt+F9", "F9"].iter().map(|s| s.to_string()));
+        candidates.extend(["Ctrl+Alt+F9", "F9"].iter().map(|s| s.to_string()));
         let mut registered: Option<HotKey> = None;
         for candidate in candidates {
             if let Ok(hotkey) = candidate.parse::<HotKey>()
