@@ -139,7 +139,7 @@ impl App {
 
         // 快捷键在独立线程注册并跑消息循环（Windows 的 WM_HOTKEY 只投递给注册线程）。
         let (tx_hotkey, rx_hotkey) = std::sync::mpsc::channel();
-        let hotkey_text = hotkey::spawn(&config.hotkey, cc.egui_ctx.clone(), tx_hotkey)?;
+        let registered = hotkey::spawn(&config.hotkey, cc.egui_ctx.clone(), tx_hotkey)?;
         {
             let forward = tx_event.clone();
             let ctx = cc.egui_ctx.clone();
@@ -173,9 +173,37 @@ impl App {
         // 托盘菜单/点击在 eframe 隐藏时通过轮询处理（logic 仍会Tick）。
         let startup_ms = START.elapsed().as_secs_f32() * 1000.0;
         eprintln!("FeatherOCR 托盘就绪：{startup_ms:.1} ms");
-        let status = format!("就绪 · 按 {hotkey_text} 截图");
+        // 注册失败（候选快捷键均被占用）时如实提示，不显示不存在的快捷键
+        let status = match &registered {
+            Some(text) => format!("就绪 · 按 {text} 截图"),
+            None => "就绪 · 快捷键注册失败（候选均被占用），请用托盘菜单截图".into(),
+        };
+        let tooltip = registered
+            .as_deref()
+            .map(|t| format!("FeatherOCR · {t} 截图"))
+            .unwrap_or_else(|| "FeatherOCR · 托盘菜单截图".into());
         // 托盘提示显示实际生效的快捷键（可能与配置不同：被占用时回退）
-        let _ = tray.set_tooltip(Some(format!("FeatherOCR · {hotkey_text} 截图")));
+        let _ = tray.set_tooltip(Some(tooltip));
+
+        // 调试自检（tools/measure-*.ps1 与文档实测用）：FEATHEROCR_BENCH_ONCE=1 时，
+        // 启动 0.5 s 后自动抓屏识别一次，打印 GUI 进程空闲/加载后的真实内存并退出。
+        if std::env::var_os("FEATHEROCR_BENCH_ONCE").is_some() {
+            let (ws, pv) = memory_pair();
+            eprintln!("FEATHEROCR_BENCH gui_idle_ws_mb={ws:.1} gui_idle_private_mb={pv:.1}");
+            let tx_work = tx_work.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                match featherocr_capture::grab_region((0, 0, 760, 220)) {
+                    Ok(frame) => {
+                        let _ = tx_work.send(WorkItem { frame, hotkey_at: Instant::now() });
+                    }
+                    Err(err) => {
+                        eprintln!("FEATHEROCR_BENCH grab 失败：{err}");
+                        std::process::exit(2);
+                    }
+                }
+            });
+        }
 
         Ok(Self {
             config,
@@ -200,13 +228,13 @@ impl App {
         }
         self.selecting = true;
         self.hotkey_at = Some(Instant::now());
+        self.error_hint = None; // 新一轮截图清除上一轮的错误提示
         eprintln!("开始选区");
         self.status = "选区中：拖拽选择，ESC 取消".into();
         let tx = self.tx_event.clone();
         let ctx = ctx.clone();
-        std::thread::Builder::new()
-            .name("featherocr-selection".into())
-            .spawn(move || {
+        let spawned =
+            std::thread::Builder::new().name("featherocr-selection".into()).spawn(move || {
                 let t0 = Instant::now();
                 let (frame, error) = match featherocr_capture::capture_selection() {
                     Ok(Some(frame)) => (Some(frame), None),
@@ -216,8 +244,12 @@ impl App {
                 let capture_ms = t0.elapsed().as_secs_f32() * 1000.0;
                 let _ = tx.send(Event::Selection { frame, error, capture_ms });
                 ctx.request_repaint();
-            })
-            .ok();
+            });
+        if let Err(err) = spawned {
+            // 复位状态，否则 selecting 卡死、之后永远无法再截图
+            self.selecting = false;
+            self.status = format!("启动选区失败：{err}");
+        }
     }
 
     fn handle(&mut self, event: Event, ctx: &egui::Context) {
@@ -243,6 +275,12 @@ impl App {
             }
             Event::Recognized { result, end_to_end_ms } => {
                 eprintln!("识别结束：{end_to_end_ms:.0} ms，ok={}", result.is_ok());
+                if std::env::var_os("FEATHEROCR_BENCH_ONCE").is_some() {
+                    let (ws, pv) = memory_pair();
+                    eprintln!(
+                        "FEATHEROCR_BENCH gui_loaded_ws_mb={ws:.1} gui_loaded_private_mb={pv:.1}"
+                    );
+                }
                 self.status = "识别完成".into();
                 match result {
                     Ok(result) => {
@@ -270,6 +308,14 @@ impl App {
                 ctx.request_repaint();
             }
             Event::Unloaded => {
+                if std::env::var_os("FEATHEROCR_BENCH_ONCE").is_some() {
+                    let (ws, pv) = memory_pair();
+                    eprintln!(
+                        "FEATHEROCR_BENCH gui_unloaded_ws_mb={ws:.1} gui_unloaded_private_mb={pv:.1}"
+                    );
+                    let _ = self.config.save();
+                    std::process::exit(0);
+                }
                 self.status = "已卸载模型（空闲）".into();
             }
         }
@@ -594,6 +640,13 @@ fn bench() -> Result<()> {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn memory_mb() -> f32 {
+    memory_pair().0
+}
+
+/// (工作集 MB, 私有提交 MB)：GUI 常驻内存按任务管理器口径实测用。
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn memory_pair() -> (f32, f32) {
     use windows::Win32::System::ProcessStatus::{
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
     };
@@ -608,10 +661,22 @@ fn memory_mb() -> f32 {
         )
         .is_ok()
     };
-    if ok { counters.WorkingSetSize as f32 / 1024.0 / 1024.0 } else { 0.0 }
+    if ok {
+        (
+            counters.WorkingSetSize as f32 / 1024.0 / 1024.0,
+            counters.PrivateUsage as f32 / 1024.0 / 1024.0,
+        )
+    } else {
+        (0.0, 0.0)
+    }
 }
 
 #[cfg(not(windows))]
 fn memory_mb() -> f32 {
     0.0
+}
+
+#[cfg(not(windows))]
+fn memory_pair() -> (f32, f32) {
+    (0.0, 0.0)
 }

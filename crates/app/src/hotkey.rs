@@ -17,14 +17,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage, WM_QUIT,
 };
 
-/// 启动快捷键线程；返回实际注册成功的快捷键字符串。
-pub fn spawn(configured: &str, ctx: egui::Context, tx: Sender<()>) -> Result<String> {
-    let fallback = configured.to_string();
-    let (id_tx, id_rx) = channel::<String>();
+/// 启动快捷键线程。返回 `Some(实际注册成功的快捷键字符串)`；
+/// `None` 表示初始化失败或所有候选快捷键都被占用（此时只能用托盘菜单截图）。
+pub fn spawn(configured: &str, ctx: egui::Context, tx: Sender<()>) -> Result<Option<String>> {
+    let (id_tx, id_rx) = channel::<Option<String>>();
     let configured = configured.to_string();
     thread::Builder::new().name("featherocr-hotkey".into()).spawn(move || {
         let Ok(manager) = GlobalHotKeyManager::new() else {
             eprintln!("初始化全局快捷键失败");
+            let _ = id_tx.send(None);
             return;
         };
         let mut candidates = vec![configured];
@@ -39,12 +40,13 @@ pub fn spawn(configured: &str, ctx: egui::Context, tx: Sender<()>) -> Result<Str
             }
         }
         let Some(hotkey) = registered else {
-            eprintln!("所有候选全局快捷键都被占用");
+            eprintln!("所有候选全局快捷键都被占用，用托盘菜单触发截图");
+            let _ = id_tx.send(None);
             return;
         };
         let text = hotkey.to_string();
         let id = hotkey.id();
-        let _ = id_tx.send(text.clone());
+        let _ = id_tx.send(Some(text.clone()));
         eprintln!("全局快捷键：{text}");
 
         let mut msg = MSG::default();
@@ -52,9 +54,6 @@ pub fn spawn(configured: &str, ctx: egui::Context, tx: Sender<()>) -> Result<Str
             while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
                 if msg.message == WM_QUIT {
                     return;
-                }
-                if msg.message == 0x0312 {
-                    eprintln!("收到 WM_HOTKEY: {}", msg.wParam.0);
                 }
                 unsafe {
                     let _ = TranslateMessage(&msg);
@@ -72,5 +71,5 @@ pub fn spawn(configured: &str, ctx: egui::Context, tx: Sender<()>) -> Result<Str
         // manager 随线程退出而销毁；不需要显式 drop。
     })?;
 
-    Ok(id_rx.recv_timeout(Duration::from_secs(3)).unwrap_or(fallback))
+    Ok(id_rx.recv_timeout(Duration::from_secs(3)).unwrap_or(None))
 }

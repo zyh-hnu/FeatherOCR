@@ -14,13 +14,14 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleBitmap,
     CreateCompatibleDC, CreateDCW, CreatePen, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, EndPaint, GetDIBits, GetStockObject, HBITMAP, HBRUSH, HDC, InvalidateRect,
-    PAINTSTRUCT, PATCOPY, PatBlt, Rectangle, SRCAND, SRCCOPY, ScreenToClient, SelectObject,
-    SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT, TextOutW, WHITE_BRUSH,
+    DeleteObject, EndPaint, GetDIBits, GetStockObject, HBITMAP, HBRUSH, HDC, HGDIOBJ,
+    InvalidateRect, PAINTSTRUCT, PATCOPY, PatBlt, Rectangle, SRCAND, SRCCOPY, ScreenToClient,
+    SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT, TextOutW,
+    WHITE_BRUSH,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -287,205 +288,251 @@ pub fn capture_selection() -> Result<Option<Frame>> {
         bail!("虚拟桌面尺寸无效");
     }
 
-    // SAFETY: 所有 GDI 句柄在返回前释放；DC/位图仅本线程使用。
-    let result: Result<Option<Frame>> = unsafe {
-        let screen_dc = CreateDCW(w!("DISPLAY"), None, None, None);
-        if screen_dc.is_invalid() {
-            bail!("CreateDCW(DISPLAY) 失败");
-        }
-        let mem_dc = CreateCompatibleDC(Some(screen_dc));
-        let frozen = CreateCompatibleBitmap(screen_dc, width, height);
-        if mem_dc.is_invalid() || frozen.is_invalid() {
-            let _ = DeleteDC(mem_dc);
-            let _ = DeleteDC(screen_dc);
-            bail!("创建冻结画面失败");
-        }
-        let old = SelectObject(mem_dc, frozen.into());
-        if !BitBlt(mem_dc, 0, 0, width, height, Some(screen_dc), vx, vy, SRCCOPY).is_ok() {
-            let _ = SelectObject(mem_dc, old);
-            let _ = DeleteObject(frozen.into());
-            let _ = DeleteDC(mem_dc);
-            let _ = DeleteDC(screen_dc);
-            bail!("冻结屏幕失败");
-        }
+    // 资源安全：句柄创建后全部记入 `res`（RAII 守卫），错误路径（含 panic）
+    // 由 Drop 统一逆序释放——窗口不会被留在屏幕上，GDI 对象（4K 屏下约 66 MB）不会泄漏。
+    let mut res = SelectionGuard::default();
 
-        // 整屏深灰位图，用于 SRCAND 压暗选区外区域（避免 StretchBlt 缩放模式影响）。
-        let dim_bitmap = CreateCompatibleBitmap(screen_dc, width, height);
-        let dim_dc = CreateCompatibleDC(Some(screen_dc));
-        if dim_bitmap.is_invalid() || dim_dc.is_invalid() {
-            let _ = SelectObject(mem_dc, old);
-            let _ = DeleteObject(frozen.into());
-            let _ = DeleteDC(mem_dc);
-            let _ = DeleteDC(screen_dc);
-            bail!("创建遮罩位图失败");
-        }
-        let old_dim = SelectObject(dim_dc, dim_bitmap.into());
-        let gray = CreateSolidBrush(COLORREF(0x00606060));
-        let old_brush = SelectObject(dim_dc, gray.into());
-        let _ = PatBlt(dim_dc, 0, 0, width, height, PATCOPY);
-        SelectObject(dim_dc, old_brush);
-        let _ = DeleteObject(gray.into());
+    let frame = (|| -> Result<Option<Frame>> {
+        // SAFETY: 窗口与消息循环仅本线程使用；句柄只记入 `res`，由其 Drop 统一释放。
+        unsafe {
+            let screen_dc = CreateDCW(w!("DISPLAY"), None, None, None);
+            if screen_dc.is_invalid() {
+                bail!("CreateDCW(DISPLAY) 失败");
+            }
+            res.screen_dc = Some(screen_dc);
 
-        let class_name = w!("FeatherOCR.SelectionOverlay");
-        let instance = GetModuleHandleW(None).unwrap_or_default();
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(wndproc),
-            hInstance: instance.into(),
-            hbrBackground: HBRUSH(GetStockObject(WHITE_BRUSH).0),
-            lpszClassName: class_name,
-            ..Default::default()
-        };
-        let atom = RegisterClassExW(&wc);
-        if atom == 0 {
-            let _ = SelectObject(dim_dc, old_dim);
-            let _ = DeleteObject(dim_bitmap.into());
-            let _ = DeleteDC(dim_dc);
-            let _ = SelectObject(mem_dc, old);
-            let _ = DeleteObject(frozen.into());
-            let _ = DeleteDC(mem_dc);
-            let _ = DeleteDC(screen_dc);
-            bail!("RegisterClassExW 失败");
-        }
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            let frozen = CreateCompatibleBitmap(screen_dc, width, height);
+            if mem_dc.is_invalid() || frozen.is_invalid() {
+                bail!("创建冻结画面失败");
+            }
+            res.mem_dc = Some(mem_dc);
+            res.frozen = Some(frozen);
+            let old = SelectObject(mem_dc, frozen.into());
+            res.old = Some(old);
+            if !BitBlt(mem_dc, 0, 0, width, height, Some(screen_dc), vx, vy, SRCCOPY).is_ok() {
+                bail!("冻结屏幕失败");
+            }
 
-        let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            class_name,
-            w!("FeatherOCR 选区"),
-            WS_POPUP,
-            vx,
-            vy,
-            width,
-            height,
-            None,
-            None,
-            Some(instance.into()),
-            None,
-        )?;
+            // 整屏深灰位图，用于 SRCAND 压暗选区外区域（避免 StretchBlt 缩放模式影响）。
+            let dim_bitmap = CreateCompatibleBitmap(screen_dc, width, height);
+            let dim_dc = CreateCompatibleDC(Some(screen_dc));
+            if dim_bitmap.is_invalid() || dim_dc.is_invalid() {
+                bail!("创建遮罩位图失败");
+            }
+            res.dim_bitmap = Some(dim_bitmap);
+            res.dim_dc = Some(dim_dc);
+            let old_dim = SelectObject(dim_dc, dim_bitmap.into());
+            res.old_dim = Some(old_dim);
+            let gray = CreateSolidBrush(COLORREF(0x00606060));
+            let old_brush = SelectObject(dim_dc, gray.into());
+            let _ = PatBlt(dim_dc, 0, 0, width, height, PATCOPY);
+            SelectObject(dim_dc, old_brush);
+            let _ = DeleteObject(gray.into());
 
-        OVERLAY.with(|cell| {
-            *cell.borrow_mut() = Some(Overlay {
-                hwnd,
-                mem_dc,
-                frozen,
-                dim_dc,
+            let class_name = w!("FeatherOCR.SelectionOverlay");
+            let instance = GetModuleHandleW(None).unwrap_or_default();
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(wndproc),
+                hInstance: instance.into(),
+                hbrBackground: HBRUSH(GetStockObject(WHITE_BRUSH).0),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let atom = RegisterClassExW(&wc);
+            if atom == 0 {
+                bail!("RegisterClassExW 失败");
+            }
+            res.class = Some(instance.into());
+
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                class_name,
+                w!("FeatherOCR 选区"),
+                WS_POPUP,
+                vx,
+                vy,
                 width,
                 height,
-                origin: (vx, vy),
-                start: None,
-                current: (0, 0),
-                done: false,
-                cancelled: false,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )?;
+            res.hwnd = Some(hwnd);
+
+            OVERLAY.with(|cell| {
+                *cell.borrow_mut() = Some(Overlay {
+                    hwnd,
+                    mem_dc,
+                    frozen,
+                    dim_dc,
+                    width,
+                    height,
+                    origin: (vx, vy),
+                    start: None,
+                    current: (0, 0),
+                    done: false,
+                    cancelled: false,
+                });
             });
-        });
 
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
-        // 立刻捕获鼠标，这样拖拽到窗口外仍能收到消息。
-        SetCapture(hwnd);
-        let p = cursor(hwnd);
-        OVERLAY.with(|cell| {
-            if let Some(state) = cell.borrow_mut().as_mut() {
-                state.current = p;
-            }
-        });
-        let _ = InvalidateRect(Some(hwnd), None, false);
-
-        let mut msg = MSG::default();
-        let mut prev_esc = false;
-        let mut prev_enter = false;
-        let mut prev_lbutton = false;
-        loop {
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                if msg.message == WM_QUIT {
-                    break;
-                }
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-
-            // 用 GetAsyncKeyState 兜底：即使窗口没能抢到焦点、或按键消息被
-            // 系统过滤（远程桌面 / 注入输入），ESC / Enter / 鼠标拖拽依然生效。
-            let esc = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
-            let enter = (GetAsyncKeyState(VK_RETURN.0 as i32) as u16 & 0x8000) != 0;
-            let lbutton = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            // 立刻捕获鼠标，这样拖拽到窗口外仍能收到消息。
+            SetCapture(hwnd);
+            let p = cursor(hwnd);
             OVERLAY.with(|cell| {
                 if let Some(state) = cell.borrow_mut().as_mut() {
-                    if esc && !prev_esc {
-                        state.cancelled = true;
-                    }
-                    if enter
-                        && !prev_enter
-                        && let Some(start) = state.start
-                    {
-                        let (l, t, r, b) = normalized(start, state.current);
-                        if r - l >= MIN_SELECT && b - t >= MIN_SELECT {
-                            state.done = true;
-                        }
-                    }
-                    if lbutton && !prev_lbutton && state.start.is_none() {
-                        let p = cursor(state.hwnd);
-                        state.start = Some(p);
-                        state.current = p;
-                        SetCapture(state.hwnd);
-                    }
-                    if !lbutton
-                        && prev_lbutton
-                        && let Some(start) = state.start
-                    {
-                        state.current = cursor(state.hwnd);
-                        ReleaseCapture().ok();
-                        let (l, t, r, b) = normalized(start, state.current);
-                        if r - l >= MIN_SELECT && b - t >= MIN_SELECT {
-                            state.done = true;
-                        } else {
-                            state.start = None;
-                        }
-                    }
+                    state.current = p;
                 }
             });
-            prev_esc = esc;
-            prev_enter = enter;
-            prev_lbutton = lbutton;
+            let _ = InvalidateRect(Some(hwnd), None, false);
 
-            let (done, cancelled) = OVERLAY.with(|cell| {
-                cell.borrow().as_ref().map(|s| (s.done, s.cancelled)).unwrap_or((false, false))
-            });
-            if done || cancelled {
-                break;
+            let mut msg = MSG::default();
+            let mut prev_esc = false;
+            let mut prev_enter = false;
+            let mut prev_lbutton = false;
+            loop {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        break;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                // 用 GetAsyncKeyState 兜底：即使窗口没能抢到焦点、或按键消息被
+                // 系统过滤（远程桌面 / 注入输入），ESC / Enter / 鼠标拖拽依然生效。
+                let esc = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
+                let enter = (GetAsyncKeyState(VK_RETURN.0 as i32) as u16 & 0x8000) != 0;
+                let lbutton = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+                OVERLAY.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().as_mut() {
+                        if esc && !prev_esc {
+                            state.cancelled = true;
+                        }
+                        if enter
+                            && !prev_enter
+                            && let Some(start) = state.start
+                        {
+                            let (l, t, r, b) = normalized(start, state.current);
+                            if r - l >= MIN_SELECT && b - t >= MIN_SELECT {
+                                state.done = true;
+                            }
+                        }
+                        if lbutton && !prev_lbutton && state.start.is_none() {
+                            let p = cursor(state.hwnd);
+                            state.start = Some(p);
+                            state.current = p;
+                            SetCapture(state.hwnd);
+                        }
+                        if !lbutton
+                            && prev_lbutton
+                            && let Some(start) = state.start
+                        {
+                            state.current = cursor(state.hwnd);
+                            ReleaseCapture().ok();
+                            let (l, t, r, b) = normalized(start, state.current);
+                            if r - l >= MIN_SELECT && b - t >= MIN_SELECT {
+                                state.done = true;
+                            } else {
+                                state.start = None;
+                            }
+                        }
+                    }
+                });
+                prev_esc = esc;
+                prev_enter = enter;
+                prev_lbutton = lbutton;
+
+                let (done, cancelled) = OVERLAY.with(|cell| {
+                    cell.borrow().as_ref().map(|s| (s.done, s.cancelled)).unwrap_or((false, false))
+                });
+                if done || cancelled {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(8));
             }
-            thread::sleep(Duration::from_millis(8));
+
+            let result = OVERLAY.with(|cell| {
+                let state = cell.borrow_mut().take();
+                state.and_then(|state| {
+                    if state.cancelled || !state.done {
+                        None
+                    } else {
+                        let rect = normalized(state.start.unwrap_or((0, 0)), state.current);
+                        Some((state, rect))
+                    }
+                })
+            });
+
+            let frame = match result {
+                Some((state, rect)) => Some(crop_frozen(&state, rect)?),
+                None => None,
+            };
+
+            Ok(frame)
         }
+    })()
+    .context("全屏选区失败")?;
+    Ok(frame)
+}
 
-        let result = OVERLAY.with(|cell| {
-            let state = cell.borrow_mut().take();
-            state.and_then(|state| {
-                if state.cancelled || !state.done {
-                    None
-                } else {
-                    let rect = normalized(state.start.unwrap_or((0, 0)), state.current);
-                    Some((state, rect))
-                }
-            })
+/// 选区期间持有的 Win32 资源。RAII：Drop 时逆序释放，任何退出路径（含 panic）都不泄漏。
+#[derive(Default)]
+struct SelectionGuard {
+    screen_dc: Option<HDC>,
+    mem_dc: Option<HDC>,
+    /// mem_dc 的原位图（GDI 不允许删除仍被选入 DC 的对象，须先恢复）。
+    old: Option<HGDIOBJ>,
+    frozen: Option<HBITMAP>,
+    dim_dc: Option<HDC>,
+    old_dim: Option<HGDIOBJ>,
+    dim_bitmap: Option<HBITMAP>,
+    hwnd: Option<HWND>,
+    /// 已成功注册的窗口类对应的模块实例（注销类时必须传入同一实例）。
+    class: Option<HINSTANCE>,
+}
+
+impl Drop for SelectionGuard {
+    fn drop(&mut self) {
+        // 防御：正常路径状态已在闭包内取走；这里确保线程局部槽位一定清空，
+        // 避免残留状态引用即将销毁的窗口。
+        OVERLAY.with(|cell| {
+            let _ = cell.borrow_mut().take();
         });
-
-        let frame = match result {
-            Some((state, rect)) => Some(crop_frozen(&state, rect)?),
-            None => None,
-        };
-
-        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
-        let _ = UnregisterClassW(class_name, Some(instance.into()));
-        let _ = SelectObject(dim_dc, old_dim);
-        let _ = DeleteObject(dim_bitmap.into());
-        let _ = DeleteDC(dim_dc);
-        let _ = SelectObject(mem_dc, old);
-        let _ = DeleteObject(frozen.into());
-        let _ = DeleteDC(mem_dc);
-        let _ = DeleteDC(screen_dc);
-
-        Ok(frame)
-    };
-    result.context("全屏选区失败")
+        // SAFETY: 仅释放本函数创建的句柄；对无效句柄调用这些函数是安全空操作。
+        unsafe {
+            if let Some(hwnd) = self.hwnd.take() {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+            }
+            if let Some(inst) = self.class.take() {
+                let _ = UnregisterClassW(w!("FeatherOCR.SelectionOverlay"), Some(inst));
+            }
+            if let Some(dc) = self.dim_dc.take() {
+                if let Some(old) = self.old_dim.take() {
+                    let _ = SelectObject(dc, old);
+                }
+                let _ = DeleteDC(dc);
+            }
+            if let Some(b) = self.dim_bitmap.take() {
+                let _ = DeleteObject(b.into());
+            }
+            if let Some(dc) = self.mem_dc.take() {
+                if let Some(old) = self.old.take() {
+                    let _ = SelectObject(dc, old);
+                }
+                let _ = DeleteDC(dc);
+            }
+            if let Some(b) = self.frozen.take() {
+                let _ = DeleteObject(b.into());
+            }
+            if let Some(dc) = self.screen_dc.take() {
+                let _ = DeleteDC(dc);
+            }
+        }
+    }
 }

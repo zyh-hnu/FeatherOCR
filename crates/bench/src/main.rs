@@ -73,7 +73,7 @@ struct Args {
     /// 关闭中西文边界补空格（默认开启，用于对比）
     #[arg(long)]
     no_cjk_spaces: bool,
-    /// 识别单行最大输入宽度（默认 1920）
+    /// 识别单行最大输入宽度（引擎默认 640，见 docs/decisions/0007-rec-width-640.md）
     #[arg(long)]
     rec_max_width: Option<u32>,
     /// 识别批大小（默认 8）
