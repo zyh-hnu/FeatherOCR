@@ -37,3 +37,6 @@ models/**/inference.json
 # 打包产物
 /dist/
 
+
+# ACL 修复工具的本地产物
+/.acl-reports/
