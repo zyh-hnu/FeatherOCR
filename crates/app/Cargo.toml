@@ -16,6 +16,7 @@ global-hotkey.workspace = true
 tray-icon.workspace = true
 arboard.workspace = true
 dirs.workspace = true
+memmap2.workspace = true
 tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true

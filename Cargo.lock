@@ -1267,6 +1267,7 @@ dependencies = [
  "featherocr-capture",
  "featherocr-engine",
  "global-hotkey",
+ "memmap2",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

@@ -19,7 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 /// 启动快捷键线程。返回 `Some(实际注册成功的快捷键字符串)`；
 /// `None` 表示初始化失败或所有候选快捷键都被占用（此时只能用托盘菜单截图）。
-pub fn spawn(configured: &str, ctx: egui::Context, tx: Sender<()>) -> Result<Option<String>> {
+/// 不需要 egui Context 唤醒：托盘阶段 10ms 轮询、GUI 阶段 250ms Tick 都会排空事件。
+pub fn spawn(configured: &str, tx: Sender<()>) -> Result<Option<String>> {
     let (id_tx, id_rx) = channel::<Option<String>>();
     let configured = configured.to_string();
     thread::Builder::new().name("featherocr-hotkey".into()).spawn(move || {
@@ -63,7 +64,6 @@ pub fn spawn(configured: &str, ctx: egui::Context, tx: Sender<()>) -> Result<Opt
             while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
                 if event.id == id {
                     let _ = tx.send(());
-                    ctx.request_repaint();
                 }
             }
             thread::sleep(Duration::from_millis(10));

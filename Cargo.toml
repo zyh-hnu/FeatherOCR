@@ -27,6 +27,7 @@ global-hotkey = "0.10"   # 全局快捷键
 tray-icon = "0.27"       # 系统托盘
 arboard = "3.7"          # 剪贴板
 dirs = "7.0"             # 配置目录
+memmap2 = "0.9"          # 中文字体内存映射（省常驻私有内存）
 windows = "0.62"         # Win32：屏幕捕获 / 多显示器 / DPI / 进程内存
 # --- 推理 ---
 # load-dynamic：运行时加载 onnxruntime.dll，编译期不依赖二进制。
