@@ -20,8 +20,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDCW, CreatePen, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, EndPaint, GetDIBits, GetStockObject, HBITMAP, HBRUSH, HDC, HGDIOBJ,
     InvalidateRect, NULL_BRUSH, PAINTSTRUCT, PATCOPY, PatBlt, Rectangle, SRCAND, SRCCOPY,
-    ScreenToClient, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt,
-    TRANSPARENT, TextOutW,
+    ScreenToClient, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -51,8 +50,6 @@ struct Overlay {
     /// 窗口客户区宽高 = 虚拟桌面宽高（物理像素）。
     width: i32,
     height: i32,
-    /// 虚拟桌面原点（物理像素，副屏可能为负）。
-    origin: (i32, i32),
     start: Option<(i32, i32)>,
     current: (i32, i32),
     done: bool,
@@ -61,14 +58,24 @@ struct Overlay {
 
 thread_local! {
     static OVERLAY: RefCell<Option<Overlay>> = const { RefCell::new(None) };
-    /// 调试用：预置选区（仅供 examples/select.rs 可视化验证渲染效果）。
-    static PENDING_SELECTION: RefCell<Option<(i32, i32, i32, i32)>> = const { RefCell::new(None) };
 }
+
+/// 调试用：预置选区（**进程级**，跨线程可见；仅供 examples/select.rs 验证渲染与裁剪。
+/// 此前用 thread_local 时辅助线程设置的值在选区线程不可见，钩子实际从未生效）。
+static PENDING_SELECTION: std::sync::Mutex<Option<(i32, i32, i32, i32)>> =
+    std::sync::Mutex::new(None);
+/// 调试用：自动确认当前选区（进程级，跨线程可见）。
+static PENDING_CONFIRM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 调试用：预置一个选区矩形（客户区坐标），下一轮消息循环生效并重绘。
 /// 供 `cargo run -p featherocr-capture --example select -- --demo` 可视化验证。
 pub fn debug_set_selection(rect: (i32, i32, i32, i32)) {
-    PENDING_SELECTION.with(|p| *p.borrow_mut() = Some(rect));
+    *PENDING_SELECTION.lock().unwrap() = Some(rect);
+}
+
+/// 调试用：把当前选区标记为确认（等效于用户松开鼠标），capture_selection 随即返回。
+pub fn debug_confirm() {
+    PENDING_CONFIRM.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 fn cursor(hwnd: HWND) -> (i32, i32) {
@@ -98,7 +105,7 @@ fn invalidate() {
 }
 
 /// 合成一帧并上屏。**双缓冲**：全帧先在 `buf_dc` 里画完（冻结→压暗→选区复原
-/// →边框/标签/放大镜），再一次 BitBlt 到窗口——屏幕上永远看不到中间态，不闪。
+/// →边框），再一次 BitBlt 到窗口——屏幕上永远看不到中间态，不闪。
 fn paint() {
     OVERLAY.with(|cell| {
         let mut binding = cell.borrow_mut();
@@ -131,44 +138,15 @@ fn paint() {
                 let null_brush = GetStockObject(NULL_BRUSH);
                 let old_brush = SelectObject(b, null_brush);
                 let pen =
-                    CreatePen(windows::Win32::Graphics::Gdi::PS_SOLID, 2, COLORREF(0x00_FFFF_00)); // 青色
+                    CreatePen(windows::Win32::Graphics::Gdi::PS_SOLID, 2, COLORREF(0x00FF_FF00)); // 青色
                 let old_pen = SelectObject(b, pen.into());
                 let _ = Rectangle(b, l, t, r, bt);
                 SelectObject(b, old_pen);
                 let _ = DeleteObject(pen.into());
                 SelectObject(b, old_brush);
-
-                // 5) 尺寸标签：白字 + 黑色阴影，任何背景上都可读。
-                SetBkMode(b, TRANSPARENT);
-                let label = format!("{} × {}", sw, sh);
-                let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
-                let (tx, ty) = (l + 6, t + 6);
-                SetTextColor(b, COLORREF(0x0000_0000));
-                let _ = TextOutW(b, tx + 1, ty + 1, &wide);
-                SetTextColor(b, COLORREF(0x00FF_FFFF));
-                let _ = TextOutW(b, tx, ty, &wide);
             }
 
-            // 6) 光标附近 8× 放大镜（16×16 物理像素 → 128×128）。
-            let (cx, cy) = state.current;
-            let half = 8;
-            let sx = (cx - half).clamp(0, (w - 16).max(0));
-            let sy = (cy - half).clamp(0, (h - 16).max(0));
-            let zoom = 128;
-            let dx = (cx + 20).clamp(0, (w - zoom).max(0));
-            let dy = (cy + 20).clamp(0, (h - zoom).max(0));
-            let _ = SetStretchBltMode(b, windows::Win32::Graphics::Gdi::COLORONCOLOR);
-            let _ = StretchBlt(b, dx, dy, zoom, zoom, Some(state.mem_dc), sx, sy, 16, 16, SRCCOPY);
-            let pen = CreatePen(windows::Win32::Graphics::Gdi::PS_SOLID, 2, COLORREF(0x00FF_FFFF));
-            let null_brush = GetStockObject(NULL_BRUSH);
-            let old_brush = SelectObject(b, null_brush);
-            let old_pen = SelectObject(b, pen.into());
-            let _ = Rectangle(b, dx, dy, dx + zoom, dy + zoom);
-            SelectObject(b, old_pen);
-            let _ = DeleteObject(pen.into());
-            SelectObject(b, old_brush);
-
-            // 7) 一次性上屏（唯一一次屏幕写入）。
+            // 5) 一次性上屏（唯一一次屏幕写入）。
             let _ = BitBlt(hdc, 0, 0, w, h, Some(b), 0, 0, SRCCOPY);
             let _ = EndPaint(state.hwnd, &ps);
         }
@@ -265,12 +243,16 @@ fn crop_frozen(state: &Overlay, rect: (i32, i32, i32, i32)) -> Result<Frame> {
     let height = (b - t).max(1);
     let full_stride = state.width as usize * 4;
 
+    // 一次性读出整幅冻结画面，再在内存里裁剪行列——与 grab_region 相同的、
+    // 已被基准反复验证的 GetDIBits 用法（StartScan=0、整幅行数）。
+    // 不用 GetDIBits 的 StartScan 从中间行读：该参数对 top-down DIB 的行序
+    // 语义与预期不符，会读到错误位置的行（表现为"选区内容识别不出来"）。
     let mut bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: state.width,
             // 负高度：要求 GDI 按从上到下的行顺序输出。
-            biHeight: -height,
+            biHeight: -state.height,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -278,30 +260,29 @@ fn crop_frozen(state: &Overlay, rect: (i32, i32, i32, i32)) -> Result<Frame> {
         },
         ..Default::default()
     };
-    let mut full = vec![0u8; full_stride * height as usize];
+    let mut full = vec![0u8; full_stride * state.height as usize];
     // SAFETY: full 容量足够；bitmap/mem_dc 在调用期间一直有效。
     let lines = unsafe {
         GetDIBits(
             state.mem_dc,
             state.frozen,
-            t as u32,
-            height as u32,
+            0,
+            state.height as u32,
             Some(full.as_mut_ptr() as *mut _),
             &mut bmi,
             DIB_RGB_COLORS,
         )
     };
     if lines == 0 {
-        bail!("从冻结画面读取选区像素失败");
+        bail!("从冻结画面读取像素失败");
     }
 
     let stride = width as usize * 4;
     let mut bgra = vec![0u8; stride * height as usize];
     for row in 0..height as usize {
-        let src = row * full_stride + l as usize * 4;
+        let src = (t as usize + row) * full_stride + l as usize * 4;
         bgra[row * stride..(row + 1) * stride].copy_from_slice(&full[src..src + stride]);
     }
-    let _ = state.origin; // 选区坐标本身就是客户区坐标，无需再加原点。
     Ok(Frame { width: width as u32, height: height as u32, stride: stride as u32, bgra })
 }
 
@@ -342,7 +323,7 @@ pub fn capture_selection() -> Result<Option<Frame>> {
                 bail!("冻结屏幕失败");
             }
 
-            // 整屏深灰位图，用于 SRCAND 压暗选区外区域（避免 StretchBlt 缩放模式影响）。
+            // 整屏深灰位图，用于 SRCAND 压暗选区外区域。
             let dim_bitmap = CreateCompatibleBitmap(screen_dc, width, height);
             let dim_dc = CreateCompatibleDC(Some(screen_dc));
             if dim_bitmap.is_invalid() || dim_dc.is_invalid() {
@@ -412,7 +393,6 @@ pub fn capture_selection() -> Result<Option<Frame>> {
                     buf_dc,
                     width,
                     height,
-                    origin: (vx, vy),
                     start: None,
                     current: (0, 0),
                     done: false,
@@ -490,17 +470,25 @@ pub fn capture_selection() -> Result<Option<Frame>> {
                 prev_lbutton = lbutton;
 
                 // 调试钩子：预置选区（examples/select --demo 可视化验证渲染）
-                PENDING_SELECTION.with(|p| {
-                    if let Some((l, t, r, b)) = p.take() {
-                        OVERLAY.with(|cell| {
-                            if let Some(state) = cell.borrow_mut().as_mut() {
-                                state.start = Some((l, t));
-                                state.current = (r, b);
-                            }
-                        });
-                        invalidate();
-                    }
-                });
+                if let Some((l, t, r, b)) = PENDING_SELECTION.lock().unwrap().take() {
+                    OVERLAY.with(|cell| {
+                        if let Some(state) = cell.borrow_mut().as_mut() {
+                            state.start = Some((l, t));
+                            state.current = (r, b);
+                        }
+                    });
+                    invalidate();
+                }
+                // 调试钩子：自动确认当前选区（等效用户松开鼠标）
+                if PENDING_CONFIRM.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    OVERLAY.with(|cell| {
+                        if let Some(state) = cell.borrow_mut().as_mut()
+                            && state.start.is_some()
+                        {
+                            state.done = true;
+                        }
+                    });
+                }
 
                 let (done, cancelled) = OVERLAY.with(|cell| {
                     cell.borrow().as_ref().map(|s| (s.done, s.cancelled)).unwrap_or((false, false))

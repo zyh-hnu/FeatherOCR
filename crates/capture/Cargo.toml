@@ -21,3 +21,7 @@ features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_LibraryLoader",
 ]
+
+# 示例保存 PNG 用（仅开发）
+[dev-dependencies]
+image.workspace = true
