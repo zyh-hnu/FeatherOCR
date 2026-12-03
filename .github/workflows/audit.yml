@@ -1,0 +1,22 @@
+# 依赖供应链审计：主流程 CI 的 deny job 之外，
+# 每天定时再跑一次——"代码没变但新漏洞披露了"也能被抓住。
+# 手动触发：Actions 页面 → Security Audit → Run workflow。
+name: Security Audit
+
+on:
+  push:
+    branches: [main]
+    paths: ['**/Cargo.toml', '**/Cargo.lock', 'deny.toml']
+  schedule:
+    - cron: '0 2 * * *'   # UTC 02:02 ≈ 北京时间 10:02
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2

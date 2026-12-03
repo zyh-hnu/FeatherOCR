@@ -55,9 +55,12 @@ powershell -File tools/fetch-models.ps1
 # 4. 检查环境
 powershell -File tools/check-env.ps1
 
-# 5. 构建
+# 5. 构建与测试
 cargo build --workspace
 cargo test --workspace
+
+# 6. 一键质量门（格式/clippy/测试/文档/unsafe 约束/依赖审计）
+powershell -File tools/quality.ps1
 ```
 
 镜像、工具链下载链接、常见坑都在 [环境搭建](docs/dev-setup.md)。
@@ -76,15 +79,15 @@ FeatherOCR/
 ├── models/           模型权重（不入库，脚本下载）
 ├── vendor/           onnxruntime.dll / DirectML.dll（不入库，手动放置）
 ├── test-data/        真实测试图片（不入库，可能含隐私）
-├── tools/            环境检查、模型下载、打包等脚本
-└── .github/          CI：fmt / clippy / test / build
+├── tools/            环境检查、模型下载、打包、质量门禁等脚本
+└── .github/          CI：10 项质量检查 + 每日依赖审计
 ```
 
 ## 文档
 
 - [环境搭建（工具链下载链接）](docs/dev-setup.md) · [卸载指南](docs/uninstall.md)
 - [开发进度](docs/progress.md) · [路线图](docs/roadmap.md) · [架构](docs/architecture.md)
-- [基准测试](docs/benchmark.md) · [决策记录](docs/decisions/) · [调研笔记](docs/research/)
+- [代码质量监控](docs/quality.md) · [基准测试](docs/benchmark.md) · [决策记录](docs/decisions/) · [调研笔记](docs/research/)
 
 ## 技术栈与致谢
 

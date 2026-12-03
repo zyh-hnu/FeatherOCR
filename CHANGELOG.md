@@ -18,6 +18,10 @@
 - 关窗后 `EmptyWorkingSet` 修剪工作集，GL/驱动映射页立刻归还
 - `FEATHEROCR_BENCH_ONCE` 五阶段内存画像（空闲→加载→弹窗→关窗→卸载）+ 二次生命周期回归（winit 二次创建事件循环已实测验证）
 - 选区可视化验证钩子：`example select --demo`（预置选区看渲染）、`--demo-confirm`（自动确认并把裁剪结果存 PNG，端到端验证裁剪像素→OCR→剪贴板）
+- **代码质量门禁机制**（调研 tokio / rustls / rust-analyzer / ripgrep 等项目 CI 后落地，见 [docs/quality.md](docs/quality.md)）：`tools/quality.ps1` 一键本地门禁；CI 拆分为并行 job（fmt / clippy / test / docs / build / msrv / unsafe / deny / typos / machete，`ci-ok` 收口）；[deny.toml](deny.toml) 依赖漏洞·许可证·版本·来源四合一检查 + 每日定时审计（audit.yml）；unsafe 白名单强制（`tools/check-unsafe.ps1`，engine 保持零 unsafe）；可选 pre-push 钩子（`tools/install-hooks.ps1`）
+- **真实截图数据集闭环**（`test-data/screenshots/`，不入库）：`tools/collect-screenshots.ps1` 批量抓屏 + OCR 草稿；`snap` 示例（`crates/capture/examples/snap.rs`）单区抓取；`model_real_screenshots` 测试动态评测已标注图片（无数据集自动跳过）；首批 13 张（10 张标注，DSH 客户端真实界面），阈值=观察基线+余量，困难样本记录不判定
+- **真实使用埋点**：识别完成/启动追加 JSONL 到 `%APPDATA%\FeatherOCR\usage.jsonl`（只记指标不记内容：耗时/尺寸/行数/触发来源/分阶段耗时/错误摘要；32 MB 自动轮转；设置页可关）；`tools/usage-report.ps1` 聚合分析（p50/p95、分阶段、面积分桶、冷识别率、取消率、失败 Top）
+- MSRV 修正：`rust-version` 1.92 → **1.95**（声明 1.92 与事实不符——egui 0.37 系 epaint_default_fonts 要求 rustc ≥1.95，被新增的 msrv 检查当场抓出；`cargo +1.95.0 check --workspace --locked` 实测通过）
 
 ### Fixed
 - **选区内容识别不出来**（用户实测反馈）：`crop_frozen` 用 `GetDIBits` 的 `StartScan` 从中间行读选区——该参数对 top-down DIB 的行序语义与预期不符，读到错误位置的行（识别"成功"但内容为空，剪贴板因空文本不复制）。改为整幅读取 + 内存裁剪（与 grab_region 相同的已验证用法）；`--demo-confirm` 实测：真实裁剪 → OCR 出精确文本 → 剪贴板内容一致
@@ -33,6 +37,9 @@
 - 默认全局快捷键：`Ctrl+Alt+A` → **`Ctrl+Alt+S`**（占用时回退 `Ctrl+Alt+F9` / `F9`）
 - 冷启动口径修正：以外部计时为准（中位 644 ms），内部自报（178 ms）不含进程创建 / 加载器 / GL 上下文；托盘优先架构后分别为 389 / 18 ms
 - 常驻内存口径修正：GUI 全进程实测为准（空闲 11 / 识别后 118 / 卸载后 11 MB 工作集），此前文档的 11.6–140 MB 混用了无 GUI 的 bench 进程数字
+
+### Removed
+- 清理死依赖（cargo-machete 检出）：app 的 `thiserror` / `tracing`、bench 的 `tracing`、workspace 声明的 `thiserror`（代码从未引用）
 
 ## 阶段 1（引擎内核）
 

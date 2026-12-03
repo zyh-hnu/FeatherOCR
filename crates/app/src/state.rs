@@ -14,7 +14,8 @@ use featherocr_capture::Frame;
 use tray_icon::menu::MenuEvent;
 
 use crate::config::Config;
-use crate::worker::{WorkItem, WorkerEvent};
+use crate::telemetry;
+use crate::worker::{Trigger, WorkItem, WorkerEvent};
 
 /// 识别结果的展示视图。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +29,7 @@ pub struct SelectionDone {
     pub frame: Option<Frame>,
     pub error: Option<String>,
     pub capture_ms: f32,
+    pub trigger: Trigger,
 }
 
 /// 托盘菜单项 ID（MenuEvent 用字符串比对）。
@@ -109,9 +111,16 @@ impl Controller {
         let tx_work = self.tx_work.clone();
         std::thread::spawn(move || {
             std::thread::sleep(delay);
+            let t0 = Instant::now();
             match featherocr_capture::grab_region((0, 0, 760, 220)) {
                 Ok(frame) => {
-                    let _ = tx_work.send(WorkItem { frame, hotkey_at: Instant::now() });
+                    let capture_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    let _ = tx_work.send(WorkItem {
+                        frame,
+                        hotkey_at: Instant::now(),
+                        capture_ms,
+                        trigger: Trigger::Bench,
+                    });
                 }
                 Err(err) => {
                     eprintln!("FEATHEROCR_BENCH grab 失败：{err}");
@@ -124,11 +133,11 @@ impl Controller {
     // ---------- 事件入口 ----------
 
     pub fn on_hotkey(&self) {
-        self.start_selection();
+        self.start_selection(Trigger::Hotkey);
     }
 
     /// 托盘菜单 / 托盘双击 / 快捷键：发起全屏选区（独立线程，带重入保护）。
-    pub fn start_selection(&self) {
+    pub fn start_selection(&self, trigger: Trigger) {
         if self.selecting.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -136,17 +145,19 @@ impl Controller {
         *self.error_hint.lock().unwrap() = None; // 新一轮截图清除上一轮的错误提示
         *self.status.lock().unwrap() = "选区中：拖拽选择，ESC 取消".into();
         eprintln!("开始选区");
+        let layered = self.config.lock().unwrap().capture_layered;
         let tx = self.tx_ctrl.clone();
         let spawned =
             std::thread::Builder::new().name("featherocr-selection".into()).spawn(move || {
                 let t0 = Instant::now();
-                let (frame, error) = match featherocr_capture::capture_selection() {
+                let opts = featherocr_capture::CaptureOptions { layered };
+                let (frame, error) = match featherocr_capture::capture_selection_with(&opts) {
                     Ok(Some(frame)) => (Some(frame), None),
                     Ok(None) => (None, None),
                     Err(err) => (None, Some(err.to_string())),
                 };
                 let capture_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                let _ = tx.send(SelectionDone { frame, error, capture_ms });
+                let _ = tx.send(SelectionDone { frame, error, capture_ms, trigger });
             });
         if let Err(err) = spawned {
             // 复位状态，否则 selecting 卡死、之后永远无法再截图
@@ -157,7 +168,7 @@ impl Controller {
 
     /// 处理选区完成报告（托盘阶段由消息泵调，GUI 阶段由 logic 调）。
     pub fn handle_selection(&self, done: SelectionDone) {
-        let SelectionDone { frame, error, capture_ms } = done;
+        let SelectionDone { frame, error, capture_ms, trigger } = done;
         eprintln!("选区结束：{capture_ms:.0} ms，frame={}", frame.is_some());
         self.selecting.store(false, Ordering::SeqCst);
         match frame {
@@ -165,12 +176,27 @@ impl Controller {
                 *self.status.lock().unwrap() = "识别中…".into();
                 *self.timing_text.lock().unwrap() = format!("选区 {capture_ms:.0} ms");
                 let at = self.hotkey_at.lock().unwrap().take().unwrap_or_else(Instant::now);
-                if self.tx_work.send(WorkItem { frame, hotkey_at: at }).is_err() {
+                if self
+                    .tx_work
+                    .send(WorkItem { frame, hotkey_at: at, capture_ms, trigger })
+                    .is_err()
+                {
                     *self.status.lock().unwrap() = "识别线程已退出".into();
                 }
                 self.request_window();
             }
             None => {
+                // 取消（无错误）也记一条：取消率/交互成本是真实使用数据的一部分
+                if error.is_none() && self.config.lock().unwrap().usage_log {
+                    telemetry::log(&serde_json::json!({
+                        "v": 1,
+                        "ts": telemetry::utc_iso_now(),
+                        "ms": telemetry::epoch_ms(),
+                        "kind": "selection_cancel",
+                        "trigger": trigger.as_str(),
+                        "capture_ms": (capture_ms * 10.0).round() / 10.0,
+                    }));
+                }
                 *self.status.lock().unwrap() =
                     error.map(|e| format!("截图失败：{e}")).unwrap_or_else(|| "已取消".into());
             }
@@ -180,7 +206,7 @@ impl Controller {
     /// 处理 OCR 工作线程事件。
     pub fn handle_worker(&self, event: WorkerEvent) {
         match event {
-            WorkerEvent::Recognized { result, end_to_end_ms } => {
+            WorkerEvent::Recognized { result, end_to_end_ms, meta } => {
                 eprintln!("识别结束：{end_to_end_ms:.0} ms，ok={}", result.is_ok());
                 if std::env::var_os("FEATHEROCR_BENCH_ONCE").is_some() {
                     let (ws, pv) = crate::memory_pair();
@@ -188,13 +214,20 @@ impl Controller {
                         "FEATHEROCR_BENCH gui_loaded_ws_mb={ws:.1} gui_loaded_private_mb={pv:.1}"
                     );
                 }
-                match result {
+                let (usage_log, provider, cjk_spaces) = {
+                    let cfg = self.config.lock().unwrap();
+                    (cfg.usage_log, cfg.provider.clone(), cfg.insert_cjk_spaces)
+                };
+                let tele = match result {
                     Ok(result) => {
                         let timing = result.timing;
                         *self.timing_text.lock().unwrap() = format!(
                             "截图→出字 {end_to_end_ms:.0} ms（加载 {:.0} · 检测 {:.0} · 识别 {:.0}）",
                             timing.load_ms, timing.det_ms, timing.rec_ms
                         );
+                        let chars = result.text.chars().count();
+                        let lines = result.text.lines().filter(|l| !l.trim().is_empty()).count();
+                        let boxes = result.boxes.len();
                         let text = result.text;
                         let auto_copy = self.config.lock().unwrap().auto_copy;
                         if auto_copy && !text.trim().is_empty() {
@@ -212,12 +245,58 @@ impl Controller {
                         }
                         *self.result.lock().unwrap() = text;
                         *self.error_hint.lock().unwrap() = None;
+                        serde_json::json!({
+                            "v": 1,
+                            "ts": telemetry::utc_iso_now(),
+                            "ms": telemetry::epoch_ms(),
+                            "kind": "recognize",
+                            "trigger": meta.trigger.as_str(),
+                            "w": meta.w,
+                            "h": meta.h,
+                            "capture_ms": r1(meta.capture_ms),
+                            "e2e_ms": r1(end_to_end_ms),
+                            "ok": true,
+                            "chars": chars,
+                            "lines": lines,
+                            "boxes": boxes,
+                            "loaded": timing.loaded_models,
+                            "load_ms": r1(timing.load_ms),
+                            "det_ms": r1(timing.det_ms),
+                            "cls_ms": r1(timing.cls_ms),
+                            "rec_ms": r1(timing.rec_ms),
+                            "rec_pre_ms": r1(timing.rec_pre_ms),
+                            "rec_infer_ms": r1(timing.rec_infer_ms),
+                            "post_ms": r1(timing.post_ms),
+                            "total_ms": r1(timing.total_ms),
+                            "provider": provider,
+                            "cjk_spaces": cjk_spaces,
+                        })
                     }
                     Err(err) => {
+                        let msg = format!("{err:#}");
                         *self.status.lock().unwrap() = format!("识别失败：{err}");
                         self.result.lock().unwrap().clear();
                         *self.error_hint.lock().unwrap() = crate::error_hint(&err);
+                        serde_json::json!({
+                            "v": 1,
+                            "ts": telemetry::utc_iso_now(),
+                            "ms": telemetry::epoch_ms(),
+                            "kind": "recognize",
+                            "trigger": meta.trigger.as_str(),
+                            "w": meta.w,
+                            "h": meta.h,
+                            "capture_ms": r1(meta.capture_ms),
+                            "e2e_ms": r1(end_to_end_ms),
+                            "ok": false,
+                            "error": msg.lines().next().unwrap_or("")
+                                .chars().take(200).collect::<String>(),
+                            "provider": provider,
+                            "cjk_spaces": cjk_spaces,
+                        })
                     }
+                };
+                if usage_log {
+                    telemetry::log(&tele);
                 }
                 self.request_window();
             }
@@ -262,7 +341,7 @@ impl Controller {
     pub fn poll_menus(&self) {
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             match event.id.0.as_str() {
-                MENU_CAPTURE => self.start_selection(),
+                MENU_CAPTURE => self.start_selection(Trigger::TrayMenu),
                 MENU_SETTINGS => {
                     *self.view.lock().unwrap() = View::Settings;
                     self.request_window();
@@ -274,7 +353,7 @@ impl Controller {
         if let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv()
             && matches!(event, tray_icon::TrayIconEvent::DoubleClick { .. })
         {
-            self.start_selection();
+            self.start_selection(Trigger::TrayDoubleClick);
         }
     }
 
@@ -301,6 +380,11 @@ impl Controller {
     pub fn save_config(&self) -> anyhow::Result<()> {
         self.config.lock().unwrap().save()
     }
+}
+
+/// 保留 1 位小数（埋点里的毫秒数字段）。
+fn r1(v: f32) -> f32 {
+    (v * 10.0).round() / 10.0
 }
 
 /// Arc 便捷别名（App 与消息泵共享同一控制器）。

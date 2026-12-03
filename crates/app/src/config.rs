@@ -20,6 +20,12 @@ pub struct Config {
     pub insert_cjk_spaces: bool,
     /// 结果弹窗是否显示各阶段耗时。
     pub show_timing: bool,
+    /// 截图时附加 CAPTUREBLT：连分层窗口（悬浮 UI / 下拉菜单）一起截入。
+    /// 代价：可能把鼠标光标拍进图里干扰识别、个别驱动会闪；OCR 默认关闭。
+    pub capture_layered: bool,
+    /// 本地使用埋点：识别耗时/尺寸/结果规模写入配置目录的 usage.jsonl。
+    /// 只记指标不记识别内容（见 telemetry.rs），用于真实场景的性能优化。
+    pub usage_log: bool,
 }
 
 impl Default for Config {
@@ -31,6 +37,8 @@ impl Default for Config {
             idle_unload_secs: 60,
             insert_cjk_spaces: true,
             show_timing: false,
+            capture_layered: false,
+            usage_log: true,
         }
     }
 }
@@ -75,6 +83,8 @@ mod tests {
         assert_eq!(c.provider, "cpu");
         assert_eq!(c.idle_unload_secs, 60);
         assert!(c.insert_cjk_spaces, "默认应开启中西文空格后处理");
+        assert!(!c.capture_layered, "OCR 默认不截分层窗口（可能拍到光标）");
+        assert!(c.usage_log, "使用埋点默认开启（只记指标，不记内容）");
     }
 
     #[test]

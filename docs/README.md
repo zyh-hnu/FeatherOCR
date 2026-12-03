@@ -3,6 +3,8 @@
 | 文档 | 内容 | 何时看 |
 |---|---|---|
 | [dev-setup.md](dev-setup.md) | 工具链下载链接、安装步骤、环境检查 | 第一次搭环境 |
+| [testing.md](testing.md) | 测试分层、怎么写单元/模型测试、提交前三道门 | 写任何测试前后 |
+| [quality.md](quality.md) | 质量门禁总览、unsafe 白名单、依赖供应链审计、分工 | 配 CI / 动依赖 / 动 unsafe 前 |
 | [uninstall.md](uninstall.md) | 开发完成后的卸载步骤（Rust / VS / 模型 / 项目） | 开发结束，清理机器 |
 | [progress.md](progress.md) | 各阶段状态、已做的决定、待办 | 每次开工前 |
 | [roadmap.md](roadmap.md) | 分阶段目标与验收标准 | 规划、确认范围 |

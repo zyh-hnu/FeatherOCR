@@ -5,30 +5,124 @@ on:
     branches: [main]
   pull_request:
 
+# 最小权限；同一 PR 新推送取消旧 run，省时间。
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # 只做编译层面的检查；涉及 GPU / 屏幕捕获的测试在本地跑，不进 CI
-  check:
+  # ---- 快检查先行（几秒级，不过就别等编译了）----
+
+  # unsafe 架构约束：只扫源码，不需要 Rust 工具链
+  unsafe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: unsafe 白名单检查
+        shell: pwsh
+        run: tools/check-unsafe.ps1
+
+  # 拼写检查（README/注释里的英文单词）
+  typos:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: crate-ci/typos@v1
+
+  # 未使用依赖检测（Cargo.toml 与代码是否同步）
+  machete:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@cargo-machete
+      - run: cargo machete
+
+  # 依赖供应链：漏洞 / 许可证 / 版本 / 来源（deny.toml）
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  # ---- 编译与测试（windows-latest：目标平台）----
+  # 涉及 GPU / 屏幕捕获 / 真实模型的测试在本地跑，不进 CI。
+
+  fmt:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt
+      - run: cargo fmt --all -- --check
 
+  clippy:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
-
-      - name: 格式检查
-        run: cargo fmt --all -- --check
-
-      - name: 编译检查（含 bench 目标，确保 bench 可编译）
+      - name: 静态检查（警告即错误，含 bench 目标确保可编译）
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: 单元测试
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: 单元 + 集成测试（不含 ignore 的模型测试）
         run: cargo test --workspace
 
+  docs:
+    runs-on: windows-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: 文档构建（坏链接即失败）
+        run: cargo doc --workspace --no-deps --document-private-items
+
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: 发布构建
-        run: cargo build --workspace --release
+        run: cargo build --workspace --release --locked
+
+  # MSRV：与根 Cargo.toml 的 rust-version 保持一致（改版本时同步这里）
+  msrv:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - name: 最低支持版本可编译检查
+        run: cargo check --workspace --all-targets --locked
+
+  # ---- 收口：分支保护只需把 ci-ok 设为 required status check ----
+  ci-ok:
+    needs: [unsafe, typos, machete, deny, fmt, clippy, test, docs, build, msrv]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: 全部 job 必须成功（或显式跳过）
+        run: |
+          results="${{ join(needs.*.result, ' ') }}"
+          echo "各 job 结果: $results"
+          if echo "$results" | grep -qE 'failure|cancelled'; then
+            echo "::error::存在失败或被取消的 job"
+            exit 1
+          fi

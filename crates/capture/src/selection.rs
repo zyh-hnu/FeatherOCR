@@ -16,7 +16,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleBitmap,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
     CreateCompatibleDC, CreateDCW, CreatePen, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, EndPaint, GetDIBits, GetStockObject, HBITMAP, HBRUSH, HDC, HGDIOBJ,
     InvalidateRect, NULL_BRUSH, PAINTSTRUCT, PATCOPY, PatBlt, Rectangle, SRCAND, SRCCOPY,
@@ -27,23 +27,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, VK_ESCAPE, VK_LBUTTON, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, MSG,
-    PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassExW, SW_SHOW, SetForegroundWindow,
-    ShowWindow, TranslateMessage, UnregisterClassW, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos,
+    IDC_CROSS, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassExW,
+    SW_SHOW, SetCursor, SetForegroundWindow, ShowWindow, TranslateMessage, UnregisterClassW,
+    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+    WM_QUIT, WM_RBUTTONDOWN, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
-use crate::{Frame, monitor::virtual_desktop_rect};
+use crate::{CaptureOptions, Frame, monitor::virtual_desktop_rect};
 
 const MIN_SELECT: i32 = 4;
 
 struct Overlay {
     hwnd: HWND,
-    /// 冻结画面所在的内存 DC（同时被 WM_PAINT 和取图使用）。
+    /// 冻结画面所在的内存 DC（同时被 WM_PAINT 和取图使用；冻结位图选入其中）。
     mem_dc: HDC,
-    frozen: HBITMAP,
     dim_dc: HDC,
     /// 全帧合成缓冲（双缓冲防闪）：每帧先在缓冲里画完，再一次上屏。
     buf_dc: HDC,
@@ -236,60 +235,89 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
-/// 从冻结位图里取出选区像素，返回 BGRA8 帧。rect 为相对虚拟桌面原点的客户区坐标。
+/// 从冻结位图里取出选区像素，返回 BGRA8 帧。rect 为覆盖层客户区坐标（与冻结位图 1:1）。
 fn crop_frozen(state: &Overlay, rect: (i32, i32, i32, i32)) -> Result<Frame> {
     let (l, t, r, b) = rect;
     let width = (r - l).max(1);
     let height = (b - t).max(1);
-    let full_stride = state.width as usize * 4;
 
-    // 一次性读出整幅冻结画面，再在内存里裁剪行列——与 grab_region 相同的、
-    // 已被基准反复验证的 GetDIBits 用法（StartScan=0、整幅行数）。
-    // 不用 GetDIBits 的 StartScan 从中间行读：该参数对 top-down DIB 的行序
-    // 语义与预期不符，会读到错误位置的行（表现为"选区内容识别不出来"）。
-    let mut bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: state.width,
-            // 负高度：要求 GDI 按从上到下的行顺序输出。
-            biHeight: -state.height,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut full = vec![0u8; full_stride * state.height as usize];
-    // SAFETY: full 容量足够；bitmap/mem_dc 在调用期间一直有效。
-    let lines = unsafe {
-        GetDIBits(
-            state.mem_dc,
-            state.frozen,
-            0,
-            state.height as u32,
-            Some(full.as_mut_ptr() as *mut _),
-            &mut bmi,
-            DIB_RGB_COLORS,
-        )
-    };
-    if lines == 0 {
-        bail!("从冻结画面读取像素失败");
-    }
+    // 把选区从冻结位图 BitBlt 到一块"选区大小"的小位图，再 GetDIBits 只读这块小图
+    // ——与 grab_region 完全相同的、被其单元测试反复验证的用法（StartScan=0、整幅
+    // 行数、负高度 top-down）。此前"整幅冻结画面读回内存再裁剪"的做法要为几百像素
+    // 的小选区分配并扫描整块屏幕（4K 约 33 MB）；现在分配与读取都只剩选区本身。
+    // 仍不可用 GetDIBits 的 StartScan 直接从冻结位图中间行读：该参数对 top-down DIB
+    // 的行序语义与预期不符，会读到错误位置的行（表现为"选区内容识别不出来"）。
+    // SAFETY: 本函数创建的 DC/位图在所有路径（含出错）上都先恢复原位图再删除；
+    // mem_dc/frozen 由调用方保证在裁剪期间存活。
+    unsafe {
+        let sel_dc = CreateCompatibleDC(Some(state.mem_dc));
+        let sel_bmp = CreateCompatibleBitmap(state.mem_dc, width, height);
+        if sel_dc.is_invalid() || sel_bmp.is_invalid() {
+            let _ = DeleteObject(sel_bmp.into());
+            let _ = DeleteDC(sel_dc);
+            bail!("创建选区位图失败");
+        }
+        let old = SelectObject(sel_dc, sel_bmp.into());
+        let blt_result = BitBlt(sel_dc, 0, 0, width, height, Some(state.mem_dc), l, t, SRCCOPY);
 
-    let stride = width as usize * 4;
-    let mut bgra = vec![0u8; stride * height as usize];
-    for row in 0..height as usize {
-        let src = (t as usize + row) * full_stride + l as usize * 4;
-        bgra[row * stride..(row + 1) * stride].copy_from_slice(&full[src..src + stride]);
+        let result: Result<Frame> = if blt_result.is_err() {
+            Err(anyhow::anyhow!("复制选区像素失败"))
+        } else {
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    // 负高度：要求 GDI 按从上到下的行顺序输出（避免上下翻转）。
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let stride = (width * 4) as usize;
+            let mut bgra = vec![0u8; stride * height as usize];
+            let lines = GetDIBits(
+                sel_dc,
+                sel_bmp,
+                0,
+                height as u32,
+                Some(bgra.as_mut_ptr() as *mut _),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            if lines == 0 {
+                Err(anyhow::anyhow!("读取选区像素失败"))
+            } else {
+                Ok(Frame {
+                    width: width as u32,
+                    height: height as u32,
+                    stride: stride as u32,
+                    bgra,
+                })
+            }
+        };
+
+        SelectObject(sel_dc, old);
+        let _ = DeleteObject(sel_bmp.into());
+        let _ = DeleteDC(sel_dc);
+        result.context("选区裁剪失败")
     }
-    Ok(Frame { width: width as u32, height: height as u32, stride: stride as u32, bgra })
 }
 
 /// 弹出全屏选区，返回选中的帧；用户取消时返回 `Ok(None)`。
 ///
-/// 必须在调用 [`crate::ensure_dpi_aware`] 之后、且从非 UI 线程调用（内部有消息循环）。
+/// 默认捕获选项（不截分层窗口）。必须在调用 [`crate::ensure_dpi_aware`] 之后、
+/// 且从非 UI 线程调用（内部有消息循环）。
 pub fn capture_selection() -> Result<Option<Frame>> {
+    capture_selection_with(&CaptureOptions::default())
+}
+
+/// 弹出全屏选区，捕获行为见 [`crate::CaptureOptions`]。
+///
+/// 必须在调用 [`crate::ensure_dpi_aware`] 之后、且从非 UI 线程调用（内部有消息循环）。
+pub fn capture_selection_with(opts: &CaptureOptions) -> Result<Option<Frame>> {
     let (vx, vy, vr, vb) = virtual_desktop_rect();
     let width = vr - vx;
     let height = vb - vy;
@@ -319,7 +347,10 @@ pub fn capture_selection() -> Result<Option<Frame>> {
             res.frozen = Some(frozen);
             let old = SelectObject(mem_dc, frozen.into());
             res.old = Some(old);
-            if !BitBlt(mem_dc, 0, 0, width, height, Some(screen_dc), vx, vy, SRCCOPY).is_ok() {
+            // CAPTUREBLT：连分层窗口（悬浮 UI / 下拉菜单）一起截入；
+            // 代价是可能拍到光标、个别驱动会闪，故默认不加。
+            let rop = if opts.layered { SRCCOPY | CAPTUREBLT } else { SRCCOPY };
+            if !BitBlt(mem_dc, 0, 0, width, height, Some(screen_dc), vx, vy, rop).is_ok() {
                 bail!("冻结屏幕失败");
             }
 
@@ -352,11 +383,18 @@ pub fn capture_selection() -> Result<Option<Frame>> {
 
             let class_name = w!("FeatherOCR.SelectionOverlay");
             let instance = GetModuleHandleW(None).unwrap_or_default();
+            // 窗口类光标设为十字，两个原因：
+            // ① 全局热键唤起覆盖层时，系统会短暂显示"忙"（沙漏）光标；类光标
+            //    若为 NULL（默认），鼠标移动到覆盖层上也不会被替换，沙漏会一直
+            //    糊在原地，挡住用户想框选的内容——尤其影响从角落开始的精确框选；
+            // ② 十字的热点在图形中心，比箭头更贴合像素级框选（Snipaste 同款）。
+            let cross = LoadCursorW(None, IDC_CROSS).unwrap_or_default();
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(wndproc),
                 hInstance: instance.into(),
+                hCursor: cross,
                 // 背景刷必须为空：整帧由 paint() 覆盖，类背景擦一次就白闪一次
                 hbrBackground: HBRUSH(GetStockObject(NULL_BRUSH).0),
                 lpszClassName: class_name,
@@ -388,7 +426,6 @@ pub fn capture_selection() -> Result<Option<Frame>> {
                 *cell.borrow_mut() = Some(Overlay {
                     hwnd,
                     mem_dc,
-                    frozen,
                     dim_dc,
                     buf_dc,
                     width,
@@ -402,6 +439,11 @@ pub fn capture_selection() -> Result<Option<Frame>> {
 
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
+            // 类光标要等鼠标移动、WM_SETCURSOR 触发后才生效；这里立刻 SetCursor
+            // 一次，把热键唤起瞬间的沙漏换掉——鼠标停在原地也能开始精确框选。
+            if !cross.is_invalid() {
+                let _ = SetCursor(Some(cross));
+            }
             // 立刻捕获鼠标，这样拖拽到窗口外仍能收到消息。
             SetCapture(hwnd);
             let p = cursor(hwnd);
@@ -511,8 +553,21 @@ pub fn capture_selection() -> Result<Option<Frame>> {
                 })
             });
 
+            // 确认/取消的第一时间就撤下覆盖窗口、释放仅绘制用的整屏资源
+            // （遮罩 + 合成缓冲，4K 下约 66 MB）：用户的屏幕立刻恢复真实桌面，
+            // 不必盯着冻结画面等裁剪完成；裁剪期间进程只多持有一份冻结位图。
+            res.close_window();
+            res.release_paint();
+
             let frame = match result {
-                Some((state, rect)) => Some(crop_frozen(&state, rect)?),
+                Some((state, rect)) => {
+                    let frame = crop_frozen(&state, rect)?;
+                    // 裁剪完成：立即释放冻结位图（4K 下约 33 MB）。
+                    // 到 OCR 运行时，选区期间的所有整屏资源都已归还，
+                    // 进程里只剩选区小图——内存峰值只出现在选区进行中。
+                    res.release_frozen();
+                    Some(frame)
+                }
                 None => None,
             };
 
@@ -540,6 +595,68 @@ struct SelectionGuard {
     hwnd: Option<HWND>,
     /// 已成功注册的窗口类对应的模块实例（注销类时必须传入同一实例）。
     class: Option<HINSTANCE>,
+}
+
+impl SelectionGuard {
+    /// 立即销毁覆盖窗口并注销窗口类：确认/取消瞬间先让用户屏幕恢复，
+    /// 之后的裁剪不再挡屏（否则用户要盯着冻结画面等裁剪完成）。
+    fn close_window(&mut self) {
+        // SAFETY: 仅销毁本守卫创建的句柄；未创建（已取走）时是空操作。
+        unsafe {
+            if let Some(hwnd) = self.hwnd.take() {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+            }
+            if let Some(inst) = self.class.take() {
+                let _ = UnregisterClassW(w!("FeatherOCR.SelectionOverlay"), Some(inst));
+            }
+        }
+    }
+
+    /// 释放仅绘制用的整屏资源（遮罩 + 合成缓冲，4K 下约 66 MB）。
+    /// 覆盖窗口撤下后不再需要；裁剪只依赖冻结位图。
+    fn release_paint(&mut self) {
+        // SAFETY: 仅释放本守卫创建的句柄；先恢复 DC 的原位图再删除对象（GDI 规则）。
+        unsafe {
+            if let Some(dc) = self.buf_dc.take() {
+                if let Some(old) = self.old_buf.take() {
+                    let _ = SelectObject(dc, old);
+                }
+                let _ = DeleteDC(dc);
+            }
+            if let Some(b) = self.buf.take() {
+                let _ = DeleteObject(b.into());
+            }
+            if let Some(dc) = self.dim_dc.take() {
+                if let Some(old) = self.old_dim.take() {
+                    let _ = SelectObject(dc, old);
+                }
+                let _ = DeleteDC(dc);
+            }
+            if let Some(b) = self.dim_bitmap.take() {
+                let _ = DeleteObject(b.into());
+            }
+        }
+    }
+
+    /// 释放冻结位图、其内存 DC 与屏幕 DC（4K 下约 33 MB）。
+    /// 只能在 [`crop_frozen`] 完成之后调用——裁剪要从冻结位图取像素。
+    fn release_frozen(&mut self) {
+        // SAFETY: 仅释放本守卫创建的句柄；先恢复 DC 的原位图再删除对象（GDI 规则）。
+        unsafe {
+            if let Some(dc) = self.mem_dc.take() {
+                if let Some(old) = self.old.take() {
+                    let _ = SelectObject(dc, old);
+                }
+                let _ = DeleteDC(dc);
+            }
+            if let Some(b) = self.frozen.take() {
+                let _ = DeleteObject(b.into());
+            }
+            if let Some(dc) = self.screen_dc.take() {
+                let _ = DeleteDC(dc);
+            }
+        }
+    }
 }
 
 impl Drop for SelectionGuard {

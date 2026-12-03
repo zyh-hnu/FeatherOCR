@@ -17,6 +17,7 @@ mod fonts;
 mod hotkey;
 mod single_instance;
 mod state;
+mod telemetry;
 mod tray_loop;
 mod worker;
 
@@ -69,6 +70,25 @@ fn run() -> Result<()> {
     }
     let startup_ms = START.elapsed().as_secs_f32() * 1000.0;
     eprintln!("FeatherOCR 托盘就绪：{startup_ms:.1} ms");
+    // 使用埋点：启动事件（版本、托盘就绪耗时、实际注册的快捷键、提供者）
+    {
+        let (usage_log, provider) = {
+            let cfg = ctrl.config.lock().unwrap();
+            (cfg.usage_log, cfg.provider.clone())
+        };
+        if usage_log {
+            telemetry::log(&serde_json::json!({
+                "v": 1,
+                "ts": telemetry::utc_iso_now(),
+                "ms": telemetry::epoch_ms(),
+                "kind": "start",
+                "version": featherocr_engine::VERSION,
+                "tray_ready_ms": (startup_ms * 10.0).round() / 10.0,
+                "hotkey": ctrl.hotkey_text.lock().unwrap().clone(),
+                "provider": provider,
+            }));
+        }
+    }
 
     // 调试：FEATHEROCR_SHOW_ON_START=1 启动即弹窗（正常启动隐藏在托盘）
     let mut show_now = std::env::var_os("FEATHEROCR_SHOW_ON_START").is_some();
@@ -108,9 +128,10 @@ fn run_gui_session(ctrl: &Shared) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("FeatherOCR")
-            .with_inner_size([560.0, 460.0])
+            .with_inner_size([640.0, 560.0])
             .with_resizable(true)
-            .with_active(true),
+            .with_active(true)
+            .with_icon(app_icon()),
         ..Default::default()
     };
     let ctrl = ctrl.clone();
@@ -119,6 +140,7 @@ fn run_gui_session(ctrl: &Shared) -> Result<()> {
         options,
         Box::new(move |cc| {
             fonts::install(&cc.egui_ctx);
+            apply_visuals(&cc.egui_ctx);
             // 调试自检：窗口打开 1.5 s 后自动关闭（配合 FEATHEROCR_BENCH_ONCE）
             let auto_close_at = std::env::var_os("FEATHEROCR_BENCH_ONCE")
                 .is_some()
@@ -137,31 +159,54 @@ struct FeatherApp {
 
 impl FeatherApp {
     fn ui_result(&self, ui: &mut egui::Ui) {
+        // ---- 错误指引（模型/dll 缺失等）：暗红卡片 ----
         if let Some(hint) = self.ctrl.error_hint.lock().unwrap().clone() {
             egui::Frame::group(ui.style())
-                .fill(egui::Color32::from_rgb(60, 30, 20))
-                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(200, 90, 40)))
-                .inner_margin(egui::Margin::same(8))
+                .fill(egui::Color32::from_rgb(64, 34, 30))
+                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(190, 92, 70)))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.label(egui::RichText::new("⚠ 无法识别").strong());
-                    ui.label(egui::RichText::new(hint).color(egui::Color32::LIGHT_YELLOW));
+                    ui.label(
+                        egui::RichText::new("⚠ 无法识别")
+                            .strong()
+                            .color(egui::Color32::from_rgb(255, 168, 150)),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(hint)
+                            .size(13.0)
+                            .color(egui::Color32::from_rgb(255, 214, 190)),
+                    );
                 });
-            ui.separator();
+            ui.add_space(10.0);
         }
+        // ---- 识别结果：深底编辑框（自带 extreme_bg 底色与圆角）----
         egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             let mut text = self.ctrl.result.lock().unwrap().clone();
             ui.add(
                 egui::TextEdit::multiline(&mut text)
-                    .desired_rows(12)
+                    .desired_rows(14)
                     .desired_width(f32::INFINITY)
                     .hint_text("识别结果会显示在这里，可选中复制"),
             );
             *self.ctrl.result.lock().unwrap() = text;
         });
-        ui.separator();
+        ui.add_space(10.0);
+        // ---- 操作条：主按钮（强调色）+ 次按钮 + 耗时 ----
         ui.horizontal(|ui| {
-            if ui.button("复制全部").clicked() {
+            let capture = egui::Button::new(
+                egui::RichText::new("重新截图").strong().size(15.0).color(egui::Color32::WHITE),
+            )
+            .fill(ACCENT)
+            .corner_radius(egui::CornerRadius::same(8));
+            if ui.add(capture).clicked() {
+                *self.ctrl.view.lock().unwrap() = View::Result;
+                self.ctrl.start_selection(worker::Trigger::ResultWindow);
+            }
+            if ui.add(egui::Button::new("复制全部")).clicked() {
                 let text = self.ctrl.result.lock().unwrap().clone();
                 if !text.is_empty() {
                     match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
@@ -170,100 +215,157 @@ impl FeatherApp {
                     }
                 }
             }
-            if ui.button("重新截图").clicked() {
-                *self.ctrl.view.lock().unwrap() = View::Result;
-                self.ctrl.start_selection();
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let timing = self.ctrl.timing_text.lock().unwrap().clone();
+                if self.ctrl.config.lock().unwrap().show_timing {
+                    ui.label(&timing);
+                } else {
+                    ui.label(egui::RichText::new(&timing).weak().small());
+                }
+            });
         });
-        let timing = self.ctrl.timing_text.lock().unwrap().clone();
-        if self.ctrl.config.lock().unwrap().show_timing {
-            ui.label(&timing);
-        } else {
-            ui.label(egui::RichText::new(&timing).weak().small());
-        }
     }
 
     fn ui_settings(&self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().item_spacing.y = 12.0;
 
             let mut cfg = self.ctrl.config.lock().unwrap();
             let mut changed = false;
+            // 卡片外观统一：faint 底、10px 圆角、16px 内边距、内部 10px 行距
+            let card = |ui: &mut egui::Ui| {
+                ui.set_min_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 10.0;
+            };
 
-            // ---- 快捷键 ----
-            ui.label(egui::RichText::new("全局快捷键").strong());
+            // ---- 全局快捷键 ----
             let mut hotkey = cfg.hotkey.clone();
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut hotkey).desired_width(160.0));
-                if ui.button("恢复默认").clicked() {
-                    hotkey = Config::default().hotkey;
-                }
-            });
+            egui::Frame::group(ui.style())
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(16))
+                .show(ui, |ui| {
+                    card(ui);
+                    ui.label(egui::RichText::new("全局快捷键").strong().size(14.0));
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut hotkey).desired_width(200.0));
+                        if ui.button("恢复默认").clicked() {
+                            hotkey = Config::default().hotkey;
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(
+                            "格式如 Ctrl+Alt+A；被占用时依次回退 Ctrl+Alt+F9 / F9。重启后生效。",
+                        )
+                        .weak()
+                        .small(),
+                    );
+                });
             if hotkey != cfg.hotkey {
                 cfg.hotkey = hotkey;
                 changed = true;
             }
-            ui.label(
-                egui::RichText::new(
-                    "格式如 Ctrl+Alt+A；被占用时依次回退 Ctrl+Alt+F9 / F9。重启后生效。",
-                )
-                .weak()
-                .small(),
-            );
 
-            ui.separator();
-
-            // ---- 行为开关 ----
-            let mut auto_copy = cfg.auto_copy;
-            if ui.checkbox(&mut auto_copy, "识别完成后自动复制到剪贴板").changed() {
-                cfg.auto_copy = auto_copy;
-                changed = true;
-            }
-            let mut show_timing = cfg.show_timing;
-            if ui.checkbox(&mut show_timing, "结果页显示各阶段耗时").changed() {
-                cfg.show_timing = show_timing;
-                changed = true;
-            }
-            let mut cjk = cfg.insert_cjk_spaces;
-            if ui.checkbox(&mut cjk, "中西文边界补空格（推荐）").changed() {
-                cfg.insert_cjk_spaces = cjk;
-                changed = true;
-            }
-
-            ui.separator();
+            // ---- 行为 ----
+            egui::Frame::group(ui.style())
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(16))
+                .show(ui, |ui| {
+                    card(ui);
+                    ui.label(egui::RichText::new("行为").strong().size(14.0));
+                    ui.add_space(2.0);
+                    let mut auto_copy = cfg.auto_copy;
+                    if ui.checkbox(&mut auto_copy, "识别完成后自动复制到剪贴板").changed() {
+                        cfg.auto_copy = auto_copy;
+                        changed = true;
+                    }
+                    let mut show_timing = cfg.show_timing;
+                    if ui.checkbox(&mut show_timing, "结果页显示各阶段耗时").changed() {
+                        cfg.show_timing = show_timing;
+                        changed = true;
+                    }
+                    let mut cjk = cfg.insert_cjk_spaces;
+                    if ui.checkbox(&mut cjk, "中西文边界补空格（推荐）").changed() {
+                        cfg.insert_cjk_spaces = cjk;
+                        changed = true;
+                    }
+                    let mut layered = cfg.capture_layered;
+                    if ui.checkbox(&mut layered, "截取分层窗口（悬浮 UI / 下拉菜单）").changed() {
+                        cfg.capture_layered = layered;
+                        changed = true;
+                    }
+                    let mut usage_log = cfg.usage_log;
+                    if ui.checkbox(&mut usage_log, "本地使用统计（用于性能优化）").changed() {
+                        cfg.usage_log = usage_log;
+                        changed = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(
+                            "默认关闭：开启后截图会连悬浮窗一起截入，但可能把鼠标光标拍进图里干扰识别，\
+                             个别显卡驱动下截屏会闪。立即生效。",
+                        )
+                        .weak()
+                        .small(),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "只记录耗时、截图尺寸、文本长度等指标，不记录识别内容，\
+                             写入 %APPDATA%\\FeatherOCR\\usage.jsonl（超 32 MB 自动轮转）。\
+                             分析：powershell -File tools/usage-report.ps1",
+                        )
+                        .weak()
+                        .small(),
+                    );
+                });
 
             // ---- 推理设备 ----
-            ui.label(egui::RichText::new("推理设备").strong());
             let prev_provider = cfg.provider.clone();
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut cfg.provider, "cpu".into(), "CPU（默认）");
-                ui.selectable_value(&mut cfg.provider, "directml".into(), "DirectML（高速）");
-            });
+            egui::Frame::group(ui.style())
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(16))
+                .show(ui, |ui| {
+                    card(ui);
+                    ui.label(egui::RichText::new("推理设备").strong().size(14.0));
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut cfg.provider, "cpu".into(), "CPU（默认）");
+                        ui.selectable_value(&mut cfg.provider, "directml".into(), "DirectML（高速）");
+                    });
+                    ui.label(
+                        egui::RichText::new(
+                            "DirectML 需要额外放置 dll，内存约 2–4 倍，见 docs/benchmark.md。重启后生效。",
+                        )
+                        .weak()
+                        .small(),
+                    );
+                });
             if cfg.provider != prev_provider {
                 changed = true;
             }
-            ui.label(
-                egui::RichText::new(
-                    "DirectML 需要额外放置 dll，内存约 2–4 倍，见 docs/benchmark.md。重启后生效。",
-                )
-                .weak()
-                .small(),
-            );
-
-            ui.separator();
 
             // ---- 空闲卸载 ----
-            ui.label(egui::RichText::new("空闲卸载模型（秒，0 = 从不）").strong());
-            let mut idle = cfg.idle_unload_secs as f32;
-            if ui.add(egui::Slider::new(&mut idle, 0.0..=600.0).integer()).changed() {
-                cfg.idle_unload_secs = idle as u64;
-                changed = true;
-            }
-            ui.label(
-                egui::RichText::new("卸载后常驻内存回落；再次识别会多花约 0.4 s 重载模型。")
-                    .weak()
-                    .small(),
-            );
+            egui::Frame::group(ui.style())
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(16))
+                .show(ui, |ui| {
+                    card(ui);
+                    ui.label(egui::RichText::new("空闲卸载模型").strong().size(14.0));
+                    ui.add_space(2.0);
+                    let mut idle = cfg.idle_unload_secs as f32;
+                    if ui.add(egui::Slider::new(&mut idle, 0.0..=600.0).integer().text("秒")).changed()
+                    {
+                        cfg.idle_unload_secs = idle as u64;
+                        changed = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(
+                            "卸载后常驻内存回落；再次识别会多花约 0.4 s 重载模型。0 = 从不卸载。",
+                        )
+                        .weak()
+                        .small(),
+                    );
+                });
+
             drop(cfg);
             if changed {
                 if let Err(err) = self.ctrl.save_config() {
@@ -301,16 +403,15 @@ impl eframe::App for FeatherApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ui, |ui| {
+        // 整体内边距 16px：内容不贴边，留白充足
+        let panel = egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::same(16));
+        egui::CentralPanel::default().frame(panel).show(ui, |ui| {
+            // ---- 标题行：应用名 + 版本 | 收起 ----
             ui.horizontal(|ui| {
-                ui.heading("FeatherOCR");
-                let view = *self.ctrl.view.lock().unwrap();
-                if ui.selectable_label(view == View::Result, "识别结果").clicked() {
-                    *self.ctrl.view.lock().unwrap() = View::Result;
-                }
-                if ui.selectable_label(view == View::Settings, "设置").clicked() {
-                    *self.ctrl.view.lock().unwrap() = View::Settings;
-                }
+                ui.label(egui::RichText::new("FeatherOCR").strong().size(21.0));
+                ui.label(
+                    egui::RichText::new(format!("v{}", featherocr_engine::VERSION)).weak().small(),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("✕ 隐藏到托盘").clicked() {
                         // 关闭窗口 = 结束 GUI 会话；GL/字体随 eframe 销毁，回到低内存托盘阶段
@@ -318,10 +419,39 @@ impl eframe::App for FeatherApp {
                     }
                 });
             });
-            ui.separator();
-            let status = self.ctrl.status.lock().unwrap().clone();
-            ui.label(&status);
-            ui.separator();
+            ui.add_space(12.0);
+            // ---- 分段页签 | 状态胶囊 ----
+            ui.horizontal(|ui| {
+                egui::Frame::default()
+                    .fill(ui.style().visuals.faint_bg_color)
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(3, 3))
+                    .show(ui, |ui| {
+                        let view = *self.ctrl.view.lock().unwrap();
+                        if tab(ui, "识别结果", view == View::Result) {
+                            *self.ctrl.view.lock().unwrap() = View::Result;
+                        }
+                        if tab(ui, "设置", view == View::Settings) {
+                            *self.ctrl.view.lock().unwrap() = View::Settings;
+                        }
+                    });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let status = self.ctrl.status.lock().unwrap().clone();
+                    egui::Frame::default()
+                        .fill(ui.style().visuals.faint_bg_color)
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("●").size(9.0).color(status_color(&status)),
+                                );
+                                ui.label(egui::RichText::new(&status).weak().size(12.5));
+                            });
+                        });
+                });
+            });
+            ui.add_space(12.0);
             let view = *self.ctrl.view.lock().unwrap();
             match view {
                 View::Result => self.ui_result(ui),
@@ -335,27 +465,163 @@ impl eframe::App for FeatherApp {
     }
 }
 
-/// 生成托盘图标与菜单（截图 / 设置… / 退出）。
-fn tray_icon() -> Result<TrayIcon> {
-    // 32×32 深蓝圆角方块 + 白色描边，不依赖外部图标文件。
-    let mut rgba = vec![0u8; 32 * 32 * 4];
-    for y in 0..32usize {
-        for x in 0..32usize {
-            let edge = x == 0 || y == 0 || x == 31 || y == 31;
-            let corner =
-                (x < 4 && y < 4) || (x > 27 && y < 4) || (x < 4 && y > 27) || (x > 27 && y > 27);
-            let p = (y * 32 + x) * 4;
-            let c = if edge {
-                [255, 255, 255, 255]
-            } else if corner {
-                [0, 0, 0, 0]
-            } else {
-                [30, 110, 200, 255]
-            };
-            rgba[p..p + 4].copy_from_slice(&c);
+/// 强调色（羽毛蓝）：主按钮、选中页签、链接与文本选区。
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(84, 160, 255);
+
+/// 深色主题微调：更沉的底色、细边框、统一圆角、按钮底色与文字对比。
+fn apply_visuals(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    // 面板 / 分组 / 输入框三层底色，层次分明
+    v.panel_fill = egui::Color32::from_rgb(23, 25, 30);
+    v.faint_bg_color = egui::Color32::from_rgb(31, 34, 41);
+    v.extreme_bg_color = egui::Color32::from_rgb(15, 17, 21);
+    v.hyperlink_color = ACCENT;
+    v.selection.bg_fill = egui::Color32::from_rgba_premultiplied(84, 160, 255, 90);
+    // 分组边框：细而低调
+    v.widgets.noninteractive.bg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(42, 46, 54));
+    // 统一圆角
+    let round = egui::CornerRadius::same(7);
+    v.widgets.noninteractive.corner_radius = round;
+    v.widgets.inactive.corner_radius = round;
+    v.widgets.hovered.corner_radius = round;
+    v.widgets.active.corner_radius = round;
+    v.widgets.open.corner_radius = round;
+    v.window_corner_radius = egui::CornerRadius::same(12);
+    v.menu_corner_radius = egui::CornerRadius::same(10);
+    // 按钮底色（常态→悬停→按下渐亮）与文字对比
+    v.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(41, 45, 53);
+    v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(50, 55, 65);
+    v.widgets.active.weak_bg_fill = egui::Color32::from_rgb(56, 62, 73);
+    v.widgets.inactive.fg_stroke.color = egui::Color32::from_rgb(222, 226, 234);
+    v.widgets.hovered.fg_stroke.color = egui::Color32::WHITE;
+    v.widgets.active.fg_stroke.color = egui::Color32::WHITE;
+    v.widgets.noninteractive.fg_stroke.color = egui::Color32::from_rgb(186, 192, 202);
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.set_visuals(v);
+    // 间距与控件尺寸（0.37 起样式按主题作用域）
+    ctx.style_mut_of(egui::Theme::Dark, |s| {
+        s.spacing.item_spacing = egui::vec2(10.0, 10.0);
+        s.spacing.button_padding = egui::vec2(14.0, 7.0);
+        s.spacing.interact_size = egui::vec2(8.0, 28.0);
+    });
+}
+
+/// 分段页签里的一枚胶囊：选中的用强调色填充，未选中的透明融入容器。
+fn tab(ui: &mut egui::Ui, text: &str, active: bool) -> bool {
+    let color = if active { egui::Color32::WHITE } else { egui::Color32::from_rgb(175, 182, 193) };
+    let mut text = egui::RichText::new(text).color(color).size(13.5);
+    if active {
+        text = text.strong();
+    }
+    let button = egui::Button::new(text)
+        .min_size(egui::vec2(0.0, 28.0))
+        .corner_radius(egui::CornerRadius::same(8));
+    let button = if active { button.fill(ACCENT) } else { button };
+    ui.add(button).clicked()
+}
+
+/// 状态圆点颜色：红=出错，黄=进行中，绿=完成/就绪，灰=其他。
+fn status_color(status: &str) -> egui::Color32 {
+    if status.contains("失败") || status.contains("错误") {
+        egui::Color32::from_rgb(235, 100, 92)
+    } else if status.contains("选区中") || status.contains("识别中") {
+        egui::Color32::from_rgb(240, 176, 66)
+    } else if status.contains("完成") || status.contains("就绪") || status.contains("已复制")
+    {
+        egui::Color32::from_rgb(106, 191, 111)
+    } else {
+        egui::Color32::from_rgb(150, 156, 165)
+    }
+}
+
+/// 程序图标：256×256 RGBA，程序化绘制，主题 = "截图取字"：
+/// 羽毛蓝渐变圆角方块 + 白色框选角标 + 三条"识别文本"行。
+/// 4× 超采样（1024×1024 上累加预乘色后平均）——边缘平滑无锯齿，
+/// 半透明边缘按预乘平均，浅色任务栏上不会出现暗色光晕。
+fn app_icon() -> egui::IconData {
+    const SIZE: u32 = 256;
+    const SS: u32 = 4;
+    let mut out = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    for oy in 0..SIZE {
+        for ox in 0..SIZE {
+            let (mut pr, mut pg, mut pb, mut pa) = (0u32, 0u32, 0u32, 0u32);
+            for dy in 0..SS {
+                for dx in 0..SS {
+                    let x = (ox * SS + dx) as f32 + 0.5;
+                    let y = (oy * SS + dy) as f32 + 0.5;
+                    let (r, g, b, a) = icon_sample(x, y);
+                    pr += r as u32 * a as u32;
+                    pg += g as u32 * a as u32;
+                    pb += b as u32 * a as u32;
+                    pa += a as u32;
+                }
+            }
+            match (
+                pr.checked_div(pa),
+                pg.checked_div(pa),
+                pb.checked_div(pa),
+                pa.checked_div(SS * SS),
+            ) {
+                (Some(r), Some(g), Some(b), Some(a)) => {
+                    out.extend_from_slice(&[r as u8, g as u8, b as u8, a as u8])
+                }
+                _ => out.extend_from_slice(&[0, 0, 0, 0]),
+            }
         }
     }
-    let icon = tray_icon::Icon::from_rgba(rgba, 32, 32).context("创建托盘图标失败")?;
+    egui::IconData { rgba: out, width: SIZE, height: SIZE }
+}
+
+/// 图标单采样（超采样坐标 0..1024），返回**非预乘** RGBA。
+fn icon_sample(x: f32, y: f32) -> (u8, u8, u8, u8) {
+    // 换算到输出像素坐标（0..256，步进 0.25）
+    let (px, py) = (x / 4.0, y / 4.0);
+    // 圆角方块 SDF：中心 128，半边 120，圆角 56
+    let (cx, cy, hw, hh, r) = (128.0, 128.0, 120.0, 120.0, 56.0);
+    let qx = (px - cx).abs() - hw + r;
+    let qy = (py - cy).abs() - hh + r;
+    let dist =
+        (qx.max(0.0) * qx.max(0.0) + qy.max(0.0) * qy.max(0.0)).sqrt() + qx.max(qy).min(0.0) - r;
+    if dist > 0.0 {
+        return (0, 0, 0, 0);
+    }
+    if icon_glyph(px, py) {
+        return (255, 255, 255, 255);
+    }
+    // 顶部亮（近天蓝）→ 底部沉（深羽毛蓝）的垂直渐变
+    let t = (py / 256.0).clamp(0.0, 1.0);
+    let lerp = |a: f32, b: f32| a + (b - a) * t;
+    (lerp(98.0, 24.0) as u8, lerp(180.0, 104.0) as u8, lerp(255.0, 226.0) as u8, 255)
+}
+
+/// 白色图形：四个框选角标（模拟截图选框）+ 三条递减的"文本行"。
+fn icon_glyph(px: f32, py: f32) -> bool {
+    let bracket = |px: f32, py: f32, mirror_x: bool, mirror_y: bool| -> bool {
+        // 镜像到对应角，再在"左上角"局部坐标系里画 ⌐ 形
+        let x = if mirror_x { 255.0 - px } else { px };
+        let y = if mirror_y { 255.0 - py } else { py };
+        let (o, arm, t) = (64.0, 44.0, 13.0);
+        (x >= o && x <= o + arm && y >= o && y <= o + t)
+            || (x >= o && x <= o + t && y >= o && y <= o + arm)
+    };
+    if bracket(px, py, false, false)
+        || bracket(px, py, true, false)
+        || bracket(px, py, false, true)
+        || bracket(px, py, true, true)
+    {
+        return true;
+    }
+    let rows = [(106.0, 100.0), (130.0, 88.0), (154.0, 62.0)];
+    rows.iter().any(|&(ry, rw)| py >= ry && py <= ry + 12.0 && px >= 86.0 && px <= 86.0 + rw)
+}
+
+/// 生成托盘图标与菜单（截图 / 设置… / 退出）。
+fn tray_icon() -> Result<TrayIcon> {
+    // 与窗口图标同一份程序化绘制（app_icon）：托盘和任务栏视觉统一。
+    let data = app_icon();
+    let icon = tray_icon::Icon::from_rgba(data.rgba, data.width, data.height)
+        .context("创建托盘图标失败")?;
 
     let menu = Menu::new();
     let capture = MenuItem::with_id(MenuId::from(MENU_CAPTURE), "截图", true, None);

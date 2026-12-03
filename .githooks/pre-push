@@ -1,0 +1,19 @@
+#!/bin/sh
+# 推送前质量门：只跑秒级/分钟级的快检查，避免打断心流。
+#   - cargo fmt --check      几秒
+#   - unsafe 架构约束         几秒
+#   - clippy -D warnings     增量缓存下通常 <1 分钟
+# 完整门禁（含测试/文档/cargo-deny）：powershell -File tools/quality.ps1
+# WIP 阶段想强行推送：git push --no-verify
+# 安装：powershell -File tools/install-hooks.ps1
+set -e
+echo "[pre-push] cargo fmt --check"
+cargo fmt --all -- --check || { echo "[pre-push] ❌ 格式不通过，先跑: cargo fmt --all"; exit 1; }
+
+echo "[pre-push] unsafe 架构约束"
+powershell -NoProfile -File tools/check-unsafe.ps1 || { echo "[pre-push] ❌ unsafe 越界"; exit 1; }
+
+echo "[pre-push] clippy -D warnings"
+cargo clippy --workspace --all-targets -- -D warnings || { echo "[pre-push] ❌ clippy 不通过"; exit 1; }
+
+echo "[pre-push] 快检查通过；完整门禁请跑 tools/quality.ps1"

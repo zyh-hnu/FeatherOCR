@@ -15,6 +15,45 @@ pub struct WorkItem {
     pub frame: Frame,
     /// 用户按下快捷键的时刻，用于统计"截图到出字"端到端耗时。
     pub hotkey_at: Instant,
+    /// 选区覆盖层耗时（拖拽交互 + 抓屏），来自 SelectionDone。
+    pub capture_ms: f32,
+    /// 本次识别的触发来源（使用埋点用）。
+    pub trigger: Trigger,
+}
+
+/// 触发来源（使用埋点用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    Hotkey,
+    TrayMenu,
+    TrayDoubleClick,
+    /// 结果窗口的"重新截图"按钮。
+    ResultWindow,
+    /// 调试自检（FEATHEROCR_BENCH_ONCE 的自动抓屏）。
+    Bench,
+}
+
+impl Trigger {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hotkey => "hotkey",
+            Self::TrayMenu => "tray_menu",
+            Self::TrayDoubleClick => "tray_double",
+            Self::ResultWindow => "result_window",
+            Self::Bench => "bench",
+        }
+    }
+}
+
+/// 一次识别的元数据（埋点/耗时统计用）。
+#[derive(Debug, Clone, Copy)]
+pub struct RecognizedMeta {
+    /// 截图区域宽高（物理像素）。
+    pub w: u32,
+    pub h: u32,
+    /// 选区覆盖层耗时。
+    pub capture_ms: f32,
+    pub trigger: Trigger,
 }
 
 /// 工作线程 → 界面线程。
@@ -23,6 +62,7 @@ pub enum WorkerEvent {
         result: anyhow::Result<OcrResult>,
         /// 从按下快捷键到识别完成的毫秒数。
         end_to_end_ms: f32,
+        meta: RecognizedMeta,
     },
     Unloaded,
 }
@@ -104,6 +144,12 @@ fn run(
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(item) => {
                 last_work = Some(Instant::now());
+                let meta = RecognizedMeta {
+                    w: item.frame.width,
+                    h: item.frame.height,
+                    capture_ms: item.capture_ms,
+                    trigger: item.trigger,
+                };
                 let opts = RecognizeOptions { insert_cjk_spaces, ..RecognizeOptions::default() };
                 let result = engine.recognize_bgra(
                     item.frame.width,
@@ -113,7 +159,7 @@ fn run(
                     &opts,
                 );
                 let end_to_end_ms = item.hotkey_at.elapsed().as_secs_f32() * 1000.0;
-                if tx.send(WorkerEvent::Recognized { result, end_to_end_ms }).is_err() {
+                if tx.send(WorkerEvent::Recognized { result, end_to_end_ms, meta }).is_err() {
                     break;
                 }
             }

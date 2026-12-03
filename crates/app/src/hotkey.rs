@@ -52,10 +52,14 @@ pub fn spawn(configured: &str, tx: Sender<()>) -> Result<Option<String>> {
 
         let mut msg = MSG::default();
         loop {
+            // SAFETY: msg 在本线程栈上；只 peek 本线程队列（hwnd=None），取出即处理，
+            // 不跨越 await 或线程边界。PeekMessageW 对空队列返回假值，无副作用。
             while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
                 if msg.message == WM_QUIT {
                     return;
                 }
+                // SAFETY: msg 是刚从本线程队列取出的有效消息；Translate/Dispatch
+                // 是标准消息泵用法，DispatchMessageW 只在本线程内派发。
                 unsafe {
                     let _ = TranslateMessage(&msg);
                     let _ = DispatchMessageW(&msg);

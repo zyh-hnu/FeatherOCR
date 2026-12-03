@@ -74,13 +74,16 @@
 | 2026-12-02 | 默认开启中西文空格后处理；阅读顺序移植 GapTree | 见 ADR 0009：平均 CER 0.066→0.050；双栏夹具 CER 0.000 |
 | 2026-12-02 | 启动以外部计时为准（644 ms 中位） | 内部自报 178 ms 不含进程创建/加载器/GL 上下文，此前口径偏乐观 |
 | 2026-12-02 | 托盘优先架构：常驻不建 GL 窗口；字体只读 mmap | 见 ADR 0010：空闲 75→11 MB 工作集，冷启动 644→389 ms |
+| 2026-12-02 | 建立质量门禁：quality.ps1 一键门禁 + CI 并行 job + cargo-deny + unsafe 白名单 | 调研 tokio/rustls/rust-analyzer 等项目 CI 后落地，见 [quality.md](quality.md) |
+| 2026-12-03 | 真实截图数据集闭环 + 本地使用埋点（usage.jsonl） | 真实数据与真实耗时是后续优化的依据；首批基线与发现见 [benchmark.md](benchmark.md) |
 
 ## 待定事项
 
 - ~~项目许可证（MIT / Apache-2.0）~~ → ✅ 已定 MIT（2026-12-01），见 [LICENSE](../LICENSE)；PP-OCR 模型为 Apache-2.0，随发行包分发时需保留其版权声明
 - git 身份为占位值（`zyh-hnu` / `zyh-hnu@users.noreply.github.com`），开源正式发布前请改成你的真实邮箱
 - 默认识别语言范围（中英 / 是否含日文、繁体）
+- GitHub 分支保护：把 CI 的 `ci-ok` 设为 required status check（仓库 Settings → Branches）
 - 界面是否需要主题 / 深色模式
-- 真实截图数据集（30 张 + 人工标注）：`test-data/screenshots/` 收集工具已具备，等人工标注
+- 真实截图数据集：✅ 闭环工具链就位（采集/草稿/标注/评测/门禁，见 testing.md §3.1），首批 13 张（10 张标注）入库 test-data/screenshots；⬜ 继续积累到 30 张并覆盖高分屏（多显示器缩放比不同的机器）
 - 与旧引擎 PaddleOCR-json 同图对比：旧引擎需 Python + paddlepaddle 环境重，暂缓
 - ~~托盘模式不建 egui 窗口~~ → ✅ 已完成（2026-12-02，ADR 0010）：托盘优先架构落地，空闲 75→11 MB、冷启动 644→389 ms

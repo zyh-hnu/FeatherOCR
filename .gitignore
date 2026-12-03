@@ -40,3 +40,6 @@ models/**/inference.json
 
 # ACL 修复工具的本地产物
 /.acl-reports/
+
+# 本地验证截图残留
+/demo-crop.png

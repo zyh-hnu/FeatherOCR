@@ -4,9 +4,12 @@
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
-    CreateDCW, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, SRCCOPY, SelectObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
+    CreateCompatibleDC, CreateDCW, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, SRCCOPY,
+    SelectObject,
 };
+
+use crate::CaptureOptions;
 
 /// 一帧捕获结果：BGRA8，行距见 `stride`（GDI 行对齐到 4 字节，这里 32bpp 恰好无额外填充）。
 pub struct Frame {
@@ -19,8 +22,14 @@ pub struct Frame {
 }
 
 /// 抓取虚拟桌面坐标系下的一块矩形区域（物理像素），(left, top, right, bottom)。
+/// 默认捕获选项（不截分层窗口）。
 /// 调用前应确保进程已通过 [`crate::ensure_dpi_aware`] 声明为 DPI aware。
 pub fn grab_region(rect: (i32, i32, i32, i32)) -> Result<Frame> {
+    grab_region_with(rect, &CaptureOptions::default())
+}
+
+/// 按给定选项抓取一块矩形区域；选项含义见 [`crate::CaptureOptions`]。
+pub fn grab_region_with(rect: (i32, i32, i32, i32), opts: &CaptureOptions) -> Result<Frame> {
     let (left, top, right, bottom) = rect;
     let width = (right - left).max(1);
     let height = (bottom - top).max(1);
@@ -48,7 +57,10 @@ pub fn grab_region(rect: (i32, i32, i32, i32)) -> Result<Frame> {
 
         let old_obj = SelectObject(mem_dc, bitmap.into());
 
-        let blt_result = BitBlt(mem_dc, 0, 0, width, height, Some(screen_dc), left, top, SRCCOPY);
+        // CAPTUREBLT：连分层窗口（悬浮 UI / 下拉菜单）一起截入；
+        // 代价是可能拍到光标、个别驱动会闪，故默认不加。
+        let rop = if opts.layered { SRCCOPY | CAPTUREBLT } else { SRCCOPY };
+        let blt_result = BitBlt(mem_dc, 0, 0, width, height, Some(screen_dc), left, top, rop);
 
         let result: Result<Frame> = if blt_result.is_err() {
             Err(anyhow::anyhow!("BitBlt 失败"))

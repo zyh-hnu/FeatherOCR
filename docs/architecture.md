@@ -41,7 +41,11 @@ pub struct OcrResult { pub blocks: Vec<TextBlock>, pub text: String, pub elapsed
 1. **图片不编码**：像素缓冲直达引擎，禁止出现 PNG/JPG 编码、base64、临时文件（`umi-bridge` 例外，那是协议要求）。
 2. **内存有上限**：模型空闲一段时间后卸载；限制 ORT 线程数（默认不超过物理核心数）；大屏截图分块处理时复用缓冲区。
 3. **界面不卡**：捕获在捕获线程、推理在工作线程、界面只做绘制；任何耗时操作不得在主线程同步等待。
-4. **unsafe 集中**：只在 `capture` 的 Win32 调用处使用，每个都带 SAFETY 注释；其余 crate `#![forbid(unsafe_code)]`。
+4. **unsafe 集中且受白名单管控**：四个 crate 根都 `#![deny(unsafe_code)]`；确实要碰
+   Win32 的模块用 `#![allow(unsafe_code)]` 显式豁免，每个 unsafe 块带 SAFETY 注释。
+   豁免清单是 [tools/check-unsafe.ps1](../tools/check-unsafe.ps1) 里的白名单（capture 的
+   grab/monitor/selection、app 的托盘/单实例/快捷键/字体等、bench 的内存计数），
+   新增 unsafe 文件必须改白名单，本地与 CI 都强制检查。详见 [quality.md](quality.md)。
 5. **中文可用**：egui 默认字体无 CJK，弹窗时必须加载中文字体（只读 mmap，随窗口销毁解除），否则全是方块。
 6. **托盘优先（ADR 0010）**：常驻阶段不建 eframe/GL 窗口——主线程轻量 Win32 消息泵
    服务托盘；结果窗口按需创建、关窗即销毁 eframe，常驻内存回到基线。

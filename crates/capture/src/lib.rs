@@ -23,9 +23,21 @@ mod grab;
 mod monitor;
 mod selection;
 
-pub use grab::{Frame, grab_region, grab_virtual_desktop};
+/// 区域捕获选项。默认值即"最保守捕获"（等价于以往行为）：
+/// OCR 等对"拍到什么"敏感的场景直接用 `CaptureOptions::default()`。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CaptureOptions {
+    /// BitBlt 附加 `CAPTUREBLT`：把分层窗口（悬浮 UI、下拉菜单、部分输入法候选框）
+    /// 一起截入。代价：可能把鼠标光标拍进图里（覆盖文字行、干扰 OCR）、
+    /// 个别驱动下截屏会闪。默认关闭，确需抓悬浮窗时再开。
+    pub layered: bool,
+}
+
+pub use grab::{Frame, grab_region, grab_region_with, grab_virtual_desktop};
 pub use monitor::{MonitorInfo, ensure_dpi_aware, list_monitors, virtual_desktop_rect};
-pub use selection::{capture_selection, debug_confirm, debug_set_selection};
+pub use selection::{
+    capture_selection, capture_selection_with, debug_confirm, debug_set_selection,
+};
 
 #[cfg(test)]
 mod tests {

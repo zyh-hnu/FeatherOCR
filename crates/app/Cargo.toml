@@ -9,7 +9,6 @@ description = "桌面程序：egui 界面、全局快捷键、系统托盘、截
 
 [dependencies]
 anyhow.workspace = true
-thiserror.workspace = true
 eframe.workspace = true
 egui.workspace = true
 global-hotkey.workspace = true
@@ -17,7 +16,6 @@ tray-icon.workspace = true
 arboard.workspace = true
 dirs.workspace = true
 memmap2.workspace = true
-tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
@@ -33,6 +31,8 @@ features = [
 
 [dependencies.featherocr-engine]
 path = "../engine"
+version = "0.1"
 
 [dependencies.featherocr-capture]
 path = "../capture"
+version = "0.1"
