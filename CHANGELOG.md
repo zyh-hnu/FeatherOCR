@@ -22,6 +22,7 @@
 - **真实截图数据集闭环**（`test-data/screenshots/`，不入库）：`tools/collect-screenshots.ps1` 批量抓屏 + OCR 草稿；`snap` 示例（`crates/capture/examples/snap.rs`）单区抓取；`model_real_screenshots` 测试动态评测已标注图片（无数据集自动跳过）；首批 13 张（10 张标注，DSH 客户端真实界面），阈值=观察基线+余量，困难样本记录不判定
 - **真实使用埋点**：识别完成/启动追加 JSONL 到 `%APPDATA%\FeatherOCR\usage.jsonl`（只记指标不记内容：耗时/尺寸/行数/触发来源/分阶段耗时/错误摘要；32 MB 自动轮转；设置页可关）；`tools/usage-report.ps1` 聚合分析（p50/p95、分阶段、面积分桶、冷识别率、取消率、失败 Top）
 - MSRV 修正：`rust-version` 1.92 → **1.95**（声明 1.92 与事实不符——egui 0.37 系 epaint_default_fonts 要求 rustc ≥1.95，被新增的 msrv 检查当场抓出；`cargo +1.95.0 check --workspace --locked` 实测通过）
+- **日志系统**：`tracing` + `tracing-subscriber` 全局接入（engine 的 tracing 输出统一落盘）；`%APPDATA%\FeatherOCR\logs\featherocr.log` 按大小轮转（8 MB × 保留 5 个，含单测验证）；panic hook 写日志；`RUST_LOG` 控制级别；屏蔽 ORT 图优化 INFO 噪音（保留 dll 版本兼容性等关键信息）；替代散落的 `eprintln!`
 
 ### Fixed
 - **选区内容识别不出来**（用户实测反馈）：`crop_frozen` 用 `GetDIBits` 的 `StartScan` 从中间行读选区——该参数对 top-down DIB 的行序语义与预期不符，读到错误位置的行（识别"成功"但内容为空，剪贴板因空文本不复制）。改为整幅读取 + 内存裁剪（与 grab_region 相同的已验证用法）；`--demo-confirm` 实测：真实裁剪 → OCR 出精确文本 → 剪贴板内容一致

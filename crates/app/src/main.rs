@@ -15,6 +15,7 @@
 mod config;
 mod fonts;
 mod hotkey;
+mod logging;
 mod single_instance;
 mod state;
 mod telemetry;
@@ -44,6 +45,8 @@ fn main() {
 }
 
 fn run() -> Result<()> {
+    // 先初始化日志（失败静默降级），保证后续任何分支都有日志可用。
+    logging::init();
     featherocr_capture::ensure_dpi_aware().context("设置 DPI 感知失败")?;
 
     if std::env::args().any(|arg| arg == "--bench") {
@@ -51,7 +54,7 @@ fn run() -> Result<()> {
     }
 
     let config = Config::load().unwrap_or_else(|err| {
-        eprintln!("读取配置失败，使用默认值：{err}");
+        tracing::warn!("读取配置失败，使用默认值：{err}");
         Config::default()
     });
     let _instance = single_instance::acquire().context("FeatherOCR 已在运行")?;
@@ -69,7 +72,7 @@ fn run() -> Result<()> {
         let _ = _tray.set_tooltip(Some(tooltip));
     }
     let startup_ms = START.elapsed().as_secs_f32() * 1000.0;
-    eprintln!("FeatherOCR 托盘就绪：{startup_ms:.1} ms");
+    tracing::info!("FeatherOCR 托盘就绪：{startup_ms:.1} ms");
     // 使用埋点：启动事件（版本、托盘就绪耗时、实际注册的快捷键、提供者）
     {
         let (usage_log, provider) = {

@@ -27,14 +27,14 @@ pub fn install(ctx: &egui::Context) {
                         list.insert(0, "featherocr-cjk".into());
                     }
                 }
-                eprintln!("中文字体：{path}（{desc}）");
+                tracing::info!("中文字体：{path}（{desc}）");
                 ctx.set_fonts(fonts);
                 return;
             }
-            None => eprintln!("中文字体加载失败，尝试下一个候选：{path}"),
+            None => tracing::warn!("中文字体加载失败，尝试下一个候选：{path}"),
         }
     }
-    eprintln!("警告：未找到可用中文字体，界面中文将显示为方块");
+    tracing::warn!("警告：未找到可用中文字体，界面中文将显示为方块");
 }
 
 /// 只读内存映射一个字体文件；失败时回退为整读（兼容映射不可用的场景）。
@@ -45,7 +45,7 @@ fn load_mapped(path: &str) -> Option<FontData> {
     let mapped = match unsafe { memmap2::Mmap::map(&file) } {
         Ok(m) => m,
         Err(err) => {
-            eprintln!("内存映射失败（{err}），回退整读：{path}");
+            tracing::warn!("内存映射失败（{err}），回退整读：{path}");
             return std::fs::read(path).ok().map(FontData::from_owned);
         }
     };

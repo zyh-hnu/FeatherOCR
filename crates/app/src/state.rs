@@ -144,7 +144,7 @@ impl Controller {
         *self.hotkey_at.lock().unwrap() = Some(Instant::now());
         *self.error_hint.lock().unwrap() = None; // 新一轮截图清除上一轮的错误提示
         *self.status.lock().unwrap() = "选区中：拖拽选择，ESC 取消".into();
-        eprintln!("开始选区");
+        tracing::debug!("开始选区");
         let layered = self.config.lock().unwrap().capture_layered;
         let tx = self.tx_ctrl.clone();
         let spawned =
@@ -169,7 +169,7 @@ impl Controller {
     /// 处理选区完成报告（托盘阶段由消息泵调，GUI 阶段由 logic 调）。
     pub fn handle_selection(&self, done: SelectionDone) {
         let SelectionDone { frame, error, capture_ms, trigger } = done;
-        eprintln!("选区结束：{capture_ms:.0} ms，frame={}", frame.is_some());
+        tracing::debug!("选区结束：{capture_ms:.0} ms，frame={}", frame.is_some());
         self.selecting.store(false, Ordering::SeqCst);
         match frame {
             Some(frame) => {
@@ -207,7 +207,7 @@ impl Controller {
     pub fn handle_worker(&self, event: WorkerEvent) {
         match event {
             WorkerEvent::Recognized { result, end_to_end_ms, meta } => {
-                eprintln!("识别结束：{end_to_end_ms:.0} ms，ok={}", result.is_ok());
+                tracing::info!("识别结束：{end_to_end_ms:.0} ms，ok={}", result.is_ok());
                 if std::env::var_os("FEATHEROCR_BENCH_ONCE").is_some() {
                     let (ws, pv) = crate::memory_pair();
                     eprintln!(
@@ -235,7 +235,7 @@ impl Controller {
                                 match Clipboard::new().and_then(|mut c| c.set_text(text.clone())) {
                                     Ok(()) => "识别完成，已复制",
                                     Err(err) => {
-                                        eprintln!("复制失败：{err}");
+                                        tracing::warn!("复制失败：{err}");
                                         "识别完成，复制失败（见日志）"
                                     }
                                 };

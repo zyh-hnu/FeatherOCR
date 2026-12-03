@@ -18,6 +18,8 @@ dirs.workspace = true
 memmap2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["fmt", "ansi", "env-filter", "registry"] }
 
 [target.'cfg(windows)'.dependencies.windows]
 workspace = true

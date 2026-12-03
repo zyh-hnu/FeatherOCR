@@ -60,6 +60,7 @@ Copy-Item (Join-Path $root 'LICENSE') $stage
     "  - 框选文字 → 识别结果自动复制到剪贴板并弹窗显示",
     "",
     "配置：%APPDATA%\FeatherOCR\config.json（快捷键 / 自动复制 / 推理设备 / 空闲卸载秒数）",
+    "日志：%APPDATA%\FeatherOCR\logs\featherocr.log（按大小轮转，保留最近 5 个）",
     "说明：模型来自 PaddleOCR（Apache-2.0），程序 MIT；详见 LICENSE。",
     "日志：启动与识别耗时输出到 stderr，可用重定向查看。"
 ) | Set-Content (Join-Path $stage '使用说明.txt') -Encoding UTF8

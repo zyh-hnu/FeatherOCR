@@ -25,7 +25,7 @@ pub fn spawn(configured: &str, tx: Sender<()>) -> Result<Option<String>> {
     let configured = configured.to_string();
     thread::Builder::new().name("featherocr-hotkey".into()).spawn(move || {
         let Ok(manager) = GlobalHotKeyManager::new() else {
-            eprintln!("初始化全局快捷键失败");
+            tracing::warn!("初始化全局快捷键失败");
             let _ = id_tx.send(None);
             return;
         };
@@ -41,14 +41,14 @@ pub fn spawn(configured: &str, tx: Sender<()>) -> Result<Option<String>> {
             }
         }
         let Some(hotkey) = registered else {
-            eprintln!("所有候选全局快捷键都被占用，用托盘菜单触发截图");
+            tracing::warn!("所有候选全局快捷键都被占用，用托盘菜单触发截图");
             let _ = id_tx.send(None);
             return;
         };
         let text = hotkey.to_string();
         let id = hotkey.id();
         let _ = id_tx.send(Some(text.clone()));
-        eprintln!("全局快捷键：{text}");
+        tracing::info!("全局快捷键：{text}");
 
         let mut msg = MSG::default();
         loop {

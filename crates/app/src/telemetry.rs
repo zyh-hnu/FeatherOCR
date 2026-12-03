@@ -62,12 +62,12 @@ pub fn log(event: &Value) {
     let path = match usage_path() {
         Ok(p) => p,
         Err(err) => {
-            eprintln!("使用埋点不可用（忽略）：{err}");
+            tracing::warn!("使用埋点不可用（忽略）：{err}");
             return;
         }
     };
     if let Err(err) = append_event(&path, event, ROTATE_BYTES) {
-        eprintln!("使用埋点写入失败（忽略）：{err}");
+        tracing::warn!("使用埋点写入失败（忽略）：{err}");
     }
 }
 
