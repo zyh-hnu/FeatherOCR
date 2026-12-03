@@ -20,6 +20,7 @@ mod single_instance;
 mod state;
 mod telemetry;
 mod tray_loop;
+mod update;
 mod worker;
 
 use std::sync::Arc;
@@ -28,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use eframe::egui;
-use state::{Controller, MENU_CAPTURE, MENU_QUIT, MENU_SETTINGS, Shared, View};
+use state::{Controller, MENU_CAPTURE, MENU_QUIT, MENU_SETTINGS, Shared, UpdateState, View};
 use tray_icon::TrayIcon;
 use tray_icon::menu::{Menu, MenuId, MenuItem};
 use tray_loop::TrayOutcome;
@@ -59,6 +60,15 @@ fn run() -> Result<()> {
     });
     let _instance = single_instance::acquire().context("FeatherOCR 已在运行")?;
     let ctrl: Shared = Arc::new(Controller::new(config)?);
+    // 启动时后台检查更新（仅在配置了更新源且开启自动检查时）。
+    // 注意：先读配置并释放锁再触发——check_update 内部会再次读配置，持锁调用会死锁。
+    let should_check = {
+        let cfg = ctrl.config.lock().unwrap();
+        cfg.auto_check_update && !cfg.update_url.trim().is_empty()
+    };
+    if should_check {
+        ctrl.check_update();
+    }
     let _tray = tray_icon()?;
     // 托盘提示显示实际生效的快捷键（可能与配置不同：被占用时回退）
     {
@@ -376,6 +386,107 @@ impl FeatherApp {
                 } else {
                     *self.ctrl.status.lock().unwrap() =
                         "已保存（快捷键/设备/空格后处理重启生效）".into();
+                }
+            }
+
+            // ---- 软件更新 ----
+            // 注意：不在此处持有 config 锁——检查/应用更新内部会再读配置（避免死锁）。
+            let (mut update_url, mut auto_check) = {
+                let cfg = self.ctrl.config.lock().unwrap();
+                (cfg.update_url.clone(), cfg.auto_check_update)
+            };
+            let update_state = self.ctrl.update_state();
+            egui::Frame::group(ui.style())
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(16))
+                .show(ui, |ui| {
+                    card(ui);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("软件更新").strong().size(14.0));
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                let busy = matches!(
+                                    update_state,
+                                    UpdateState::Checking | UpdateState::Downloading
+                                );
+                                let can_check = !busy && !update_url.trim().is_empty();
+                                if ui.add_enabled(can_check, egui::Button::new("检查更新")).clicked()
+                                {
+                                    self.ctrl.check_update();
+                                }
+                            },
+                        );
+                    });
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.label("当前版本");
+                        ui.label(
+                            egui::RichText::new(format!("v{}", featherocr_engine::VERSION))
+                                .strong(),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    match &update_state {
+                        UpdateState::Idle => {
+                            ui.label(
+                                egui::RichText::new("配置更新源后手动检查，或开启启动时自动检查。")
+                                    .weak()
+                                    .small(),
+                            );
+                        }
+                        UpdateState::Checking => {
+                            ui.label("正在检查更新…");
+                        }
+                        UpdateState::UpToDate => {
+                            ui.label("已是最新版本。");
+                        }
+                        UpdateState::Available(info) => {
+                            ui.label(
+                                egui::RichText::new(format!("发现新版本 v{}", info.version))
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(106, 191, 111)),
+                            );
+                            if !info.notes.trim().is_empty() {
+                                ui.label(egui::RichText::new(&info.notes).weak().small());
+                            }
+                            ui.add_space(4.0);
+                            if ui.button("下载并更新（将自动重启）").clicked() {
+                                self.ctrl.apply_update();
+                            }
+                        }
+                        UpdateState::Downloading => {
+                            ui.label("正在下载并校验更新包…");
+                        }
+                        UpdateState::ReadyToRestart { version } => {
+                            ui.label(format!("更新 v{version} 已就绪，正在重启应用…"));
+                        }
+                        UpdateState::Error(e) => {
+                            ui.label(
+                                egui::RichText::new(format!("更新失败：{e}"))
+                                    .color(egui::Color32::from_rgb(235, 100, 92)),
+                            );
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("更新源（HTTP(S) 或本地路径）");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut update_url)
+                                .desired_width(320.0)
+                                .hint_text("例如 http://内网服务器/featherocr 或 D:\\updates\\featherocr"),
+                        );
+                    });
+                    ui.checkbox(&mut auto_check, "启动时自动检查更新").on_hover_text(
+                        "仅当更新源已填写时生效；检查失败会静默记录到日志，不打扰使用。",
+                    );
+                });
+            {
+                let mut cfg = self.ctrl.config.lock().unwrap();
+                if update_url != cfg.update_url || auto_check != cfg.auto_check_update {
+                    cfg.update_url = update_url;
+                    cfg.auto_check_update = auto_check;
+                    let _ = self.ctrl.save_config();
                 }
             }
         });

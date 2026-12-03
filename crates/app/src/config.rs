@@ -26,6 +26,11 @@ pub struct Config {
     /// 本地使用埋点：识别耗时/尺寸/结果规模写入配置目录的 usage.jsonl。
     /// 只记指标不记识别内容（见 telemetry.rs），用于真实场景的性能优化。
     pub usage_log: bool,
+    /// 更新源基础目录：HTTP(S) URL 或本地路径/UNC（见 update.rs 协议）。
+    /// 空表示禁用更新检查。
+    pub update_url: String,
+    /// 启动时在后台自动检查更新（仅当 update_url 非空）。
+    pub auto_check_update: bool,
 }
 
 impl Default for Config {
@@ -39,6 +44,8 @@ impl Default for Config {
             show_timing: false,
             capture_layered: false,
             usage_log: true,
+            update_url: String::new(),
+            auto_check_update: false,
         }
     }
 }
@@ -85,6 +92,8 @@ mod tests {
         assert!(c.insert_cjk_spaces, "默认应开启中西文空格后处理");
         assert!(!c.capture_layered, "OCR 默认不截分层窗口（可能拍到光标）");
         assert!(c.usage_log, "使用埋点默认开启（只记指标，不记内容）");
+        assert!(c.update_url.is_empty(), "更新源默认空 = 禁用");
+        assert!(!c.auto_check_update, "自动检查默认关闭");
     }
 
     #[test]

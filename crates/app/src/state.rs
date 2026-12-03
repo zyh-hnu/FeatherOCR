@@ -4,6 +4,7 @@
 //! eframe 的 App 每个窗口会话重建一次、只做展示——窗口关闭后 eframe 与 GL 上下文
 //! 整体销毁，常驻内存回到托盘基线。
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -15,6 +16,7 @@ use tray_icon::menu::MenuEvent;
 
 use crate::config::Config;
 use crate::telemetry;
+use crate::update::{self, CheckOutcome, LatestInfo};
 use crate::worker::{Trigger, WorkItem, WorkerEvent};
 
 /// 识别结果的展示视图。
@@ -22,6 +24,23 @@ use crate::worker::{Trigger, WorkItem, WorkerEvent};
 pub enum View {
     Result,
     Settings,
+}
+
+/// 更新流程状态（设置页展示用）。
+#[derive(Debug, Clone, Default)]
+pub enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    /// 当前已是最新版本。
+    UpToDate,
+    Available(LatestInfo),
+    Downloading,
+    /// 下载/校验/暂存完成，等待重启应用。
+    ReadyToRestart {
+        version: String,
+    },
+    Error(String),
 }
 
 /// 选区线程完成后的报告（成功则带选区帧，取消/失败则 error/None）。
@@ -57,6 +76,10 @@ pub struct Controller {
     rx_ctrl: Mutex<Receiver<SelectionDone>>,
     rx_hotkey: Mutex<Receiver<()>>,
     rx_work: Mutex<Receiver<WorkerEvent>>,
+    /// 更新流程状态。
+    update_state: Mutex<UpdateState>,
+    /// 检查/应用更新进行中（防重入）。
+    update_busy: AtomicBool,
 }
 
 impl Controller {
@@ -94,6 +117,8 @@ impl Controller {
             rx_ctrl: Mutex::new(rx_ctrl),
             rx_hotkey: Mutex::new(rx_hotkey),
             rx_work: Mutex::new(rx_work),
+            update_state: Mutex::new(UpdateState::Idle),
+            update_busy: AtomicBool::new(false),
         };
 
         // 调试自检（文档实测用）：启动 0.5 s 后自动抓屏识别一次；
@@ -379,6 +404,107 @@ impl Controller {
 
     pub fn save_config(&self) -> anyhow::Result<()> {
         self.config.lock().unwrap().save()
+    }
+
+    // ---------- 版本更新 ----------
+
+    /// 读取更新源；空则置 Error 并返回 None。
+    fn update_base(&self) -> Option<String> {
+        let base = self.config.lock().unwrap().update_url.trim().to_owned();
+        if base.is_empty() {
+            *self.update_state.lock().unwrap() =
+                UpdateState::Error("未配置更新源（设置页填写）".into());
+            return None;
+        }
+        Some(base)
+    }
+
+    /// 当前更新状态（供设置页展示）。
+    pub fn update_state(&self) -> UpdateState {
+        self.update_state.lock().unwrap().clone()
+    }
+
+    /// 后台检查更新（防重入）。结果写入 `update_state`。
+    pub fn check_update(self: &Arc<Self>) {
+        if self.update_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(base) = self.update_base() else {
+            self.update_busy.store(false, Ordering::SeqCst);
+            return;
+        };
+        *self.update_state.lock().unwrap() = UpdateState::Checking;
+        let this = self.clone();
+        std::thread::spawn(move || {
+            match update::check_latest(&base) {
+                CheckOutcome::Available(info) => {
+                    tracing::info!("发现新版本 v{}", info.version);
+                    *this.update_state.lock().unwrap() = UpdateState::Available(info);
+                }
+                CheckOutcome::UpToDate => {
+                    *this.update_state.lock().unwrap() = UpdateState::UpToDate;
+                }
+                CheckOutcome::Error(e) => {
+                    tracing::warn!("检查更新失败：{e}");
+                    *this.update_state.lock().unwrap() = UpdateState::Error(e);
+                }
+            }
+            this.update_busy.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// 下载并应用已发现的更新：校验 → 暂存 → 生成替换脚本 → 重启本程序。
+    pub fn apply_update(self: &Arc<Self>) {
+        if self.update_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let info = match &*self.update_state.lock().unwrap() {
+            UpdateState::Available(info) => info.clone(),
+            _ => {
+                self.update_busy.store(false, Ordering::SeqCst);
+                return;
+            }
+        };
+        *self.update_state.lock().unwrap() = UpdateState::Downloading;
+        let this = self.clone();
+        std::thread::spawn(move || {
+            let res = (|| -> anyhow::Result<()> {
+                let base = this.config.lock().unwrap().update_url.trim().to_owned();
+                let data = update::download_zip(&base, &info)?;
+                let root = update::update_root()?;
+                update::unzip_to_stage(&data, &root)?;
+                let exe_dir = std::env::current_exe()?
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| PathBuf::from("."));
+                update::write_apply_bat(&root, &exe_dir)?;
+                Ok(())
+            })();
+            match res {
+                Ok(()) => {
+                    *this.update_state.lock().unwrap() =
+                        UpdateState::ReadyToRestart { version: info.version.clone() };
+                    // 触发替换脚本并退出当前进程（脚本等待 2s 后强制结束再覆盖重启）。
+                    if let Ok(root) = update::update_root() {
+                        let bat = root.join("apply-update.bat");
+                        if bat.is_file() {
+                            let _ = std::process::Command::new("cmd")
+                                .args(["/c", "start", "", "/b", bat.to_str().unwrap_or_default()])
+                                .spawn();
+                            std::thread::sleep(Duration::from_millis(300));
+                            std::process::exit(0);
+                        }
+                    }
+                    *this.update_state.lock().unwrap() =
+                        UpdateState::Error("无法定位更新脚本".into());
+                }
+                Err(e) => {
+                    tracing::warn!("应用更新失败：{e:#}");
+                    *this.update_state.lock().unwrap() = UpdateState::Error(format!("{e:#}"));
+                }
+            }
+            this.update_busy.store(false, Ordering::SeqCst);
+        });
     }
 }
 
