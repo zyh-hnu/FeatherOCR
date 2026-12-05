@@ -43,6 +43,24 @@ struct Node {
     children: Vec<usize>,
 }
 
+/// 相邻两行是否存在任意块的 x 区间相交。
+///
+/// 若相邻行之间完全没有 x 重叠，说明各行横向独立（上下分层结构），不是多栏布局——
+/// 此时 GapTree 会把上方右偏的单块误判为独立“右栏”，导致列主序输出颠倒。
+fn rows_have_overlap(rows: &[Vec<Unit>]) -> bool {
+    for w in rows.windows(2) {
+        for a in &w[0] {
+            for b in &w[1] {
+                // x 区间相交（含边界）
+                if a.x0 <= b.x1 && b.x0 <= a.x1 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// 返回按阅读顺序排列的下标。
 pub fn reading_order(boxes: &[RotatedRect]) -> Vec<usize> {
     if boxes.is_empty() {
@@ -52,6 +70,11 @@ pub fn reading_order(boxes: &[RotatedRect]) -> Vec<usize> {
     let page_l = units.iter().map(|u| u.x0).fold(f32::INFINITY, f32::min) - 1.0;
     let page_r = units.iter().map(|u| u.x1).fold(f32::NEG_INFINITY, f32::max) + 1.0;
     let (cuts, rows) = cuts_and_rows(&units, page_l, page_r);
+    // 纯上下结构：相邻行横向完全分离时直接行主序（上→下，行内左→右），
+    // 避免 GapTree 把上方右偏单块误判为右栏。
+    if !rows_have_overlap(&rows) {
+        return rows.into_iter().flatten().map(|u| u.idx).collect();
+    }
     layout_tree(&cuts, &rows)
 }
 
@@ -115,13 +138,22 @@ fn cuts_and_rows(units: &[Unit], page_l: f32, page_r: f32) -> (Vec<Cut>, Vec<Vec
     let mut i = 0usize;
     let mut row_index = 0usize;
     while i < units.len() {
-        // ---- 当前行：首块底部以上（含）的所有块 ----
-        let bottom = units[i].y1;
+        // ---- 当前行：首块顶部起，容差内（行高 × 0.35，封顶 64px）的块 ----
+        // 修复：此前用"首块底部"一刀切，紧凑多行区（如任务栏时间↔日期，垂直错位
+        // 约 12px）会被并成一行，随后行内 x 排序颠倒 y 顺序。
+        let top = units[i].y0;
+        let mut row_max_h = units[i].y1 - units[i].y0;
         let mut row = vec![units[i]];
         let mut j = i + 1;
-        while j < units.len() && units[j].y0 <= bottom {
-            row.push(units[j]);
-            j += 1;
+        while j < units.len() {
+            let tol = (row_max_h.min(64.0) * 0.35).max(3.0);
+            if units[j].y0 - top <= tol {
+                row_max_h = row_max_h.max(units[j].y1 - units[j].y0);
+                row.push(units[j]);
+                j += 1;
+            } else {
+                break;
+            }
         }
         i = j - 1;
         row.sort_by(|a, b| a.x0.total_cmp(&b.x0).then(a.x1.total_cmp(&b.x1)));
@@ -415,6 +447,42 @@ mod tests {
             rect(600.0, 150.0, 200.0, 20.0), // 右栏 2
         ];
         assert_eq!(reading_order(&boxes), vec![0, 1, 3, 2, 4], "标题 -> 左栏 -> 右栏");
+    }
+
+    #[test]
+    fn reading_order_vertical_separated_rows_not_treated_as_columns() {
+        // 920×160 哨兵形状：上方右偏单块 + 下方左侧三块，相邻行 x 无重叠。
+        // 修复前 GapTree 把上方块误判为右栏，列主序导致它最后输出。
+        let boxes = [
+            rect(640.0, 95.0, 167.0, 19.0),  // GLM-5.3（上，x 556..724）
+            rect(25.0, 141.0, 55.0, 21.0),   // 8 tok/s（下左）
+            rect(143.0, 141.0, 122.0, 20.0), // 缓存命中（下中）
+            rect(266.0, 142.0, 58.0, 19.0),  // 27%（下右）
+        ];
+        assert_eq!(reading_order(&boxes), vec![0, 1, 2, 3], "应先上后下，行内左→右");
+    }
+
+    #[test]
+    fn reading_order_non_overlapping_rows_row_major() {
+        // 相邻行横向完全分离：纯上下结构，不被当作多栏
+        let boxes = [
+            rect(100.0, 50.0, 200.0, 20.0),  // 行1
+            rect(400.0, 150.0, 200.0, 20.0), // 行2 左
+            rect(700.0, 155.0, 160.0, 20.0), // 行2 右
+        ];
+        assert_eq!(reading_order(&boxes), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn reading_order_two_columns_still_column_major() {
+        // 相邻行 x 有重叠（栏之间），保留列主序
+        let boxes = [
+            rect(200.0, 100.0, 200.0, 20.0), // 左栏 1
+            rect(600.0, 100.0, 200.0, 20.0), // 右栏 1
+            rect(200.0, 200.0, 200.0, 20.0), // 左栏 2
+            rect(600.0, 200.0, 200.0, 20.0), // 右栏 2
+        ];
+        assert_eq!(reading_order(&boxes), vec![0, 2, 1, 3], "列主序仍生效");
     }
 
     #[test]

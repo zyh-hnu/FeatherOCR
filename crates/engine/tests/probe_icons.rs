@@ -37,6 +37,23 @@ fn probe_icon_boxes() {
     for name in &names {
         let path = dir.join(name);
         let img = load_rgb(&path);
+        if name.contains("920x160") || name.contains("1920x45") {
+            let res = engine.recognize_rgb(&img, &RecognizeOptions::default()).expect("recognize");
+            eprintln!("== {name} reading order ==");
+            for (i, b) in res.boxes.iter().enumerate() {
+                let xs = [b.quad[0].x, b.quad[1].x, b.quad[2].x, b.quad[3].x];
+                let ys = [b.quad[0].y, b.quad[1].y, b.quad[2].y, b.quad[3].y];
+                let x0 = xs.iter().cloned().fold(f32::INFINITY, f32::min);
+                let x1 = xs.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let y0 = ys.iter().cloned().fold(f32::INFINITY, f32::min);
+                let y1 = ys.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                eprintln!(
+                    "  [{i}] x[{x0:.1},{x1:.1}] y[{y0:.1},{y1:.1}] conf={:.2} {:?}",
+                    b.confidence, b.text
+                );
+            }
+            continue;
+        }
         let (rw, rh) = det_input_size(img.width, img.height, DetParams::default().limit);
         let sx = rw as f32 / img.width as f32;
         let sy = rh as f32 / img.height as f32;
