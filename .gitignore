@@ -43,3 +43,6 @@ models/**/inference.json
 
 # 本地验证截图残留
 /demo-crop.png
+
+# 探针输出
+/probe_icons.txt
