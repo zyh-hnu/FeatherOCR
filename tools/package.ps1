@@ -51,6 +51,7 @@ Copy-Item $exe $stage
 Copy-Item $dll $stage
 Copy-Item $models (Join-Path $stage 'models\pp-ocrv5-mobile') -Recurse
 Copy-Item (Join-Path $root 'LICENSE') $stage
+Copy-Item (Join-Path $root 'FAQ.txt') $stage
 @(
     "FeatherOCR v$version —— 截图取字（Windows x64）",
     "",
@@ -61,6 +62,7 @@ Copy-Item (Join-Path $root 'LICENSE') $stage
     "",
     "配置：%APPDATA%\FeatherOCR\config.json（快捷键 / 自动复制 / 推理设备 / 空闲卸载秒数）",
     "日志：%APPDATA%\FeatherOCR\logs\featherocr.log（按大小轮转，保留最近 5 个）",
+    "问题排查：见同目录 FAQ.txt",
     "更新：设置页配置更新源（HTTP(S) 或本地路径，含 latest.json 与发行 zip），检查→SHA256 校验→自动重启完成更新",
     "说明：模型来自 PaddleOCR（Apache-2.0），程序 MIT；详见 LICENSE。",
     "日志：启动与识别耗时输出到 stderr，可用重定向查看。"
