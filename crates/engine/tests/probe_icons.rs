@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 
 use featherocr_engine::{
-    Engine, EngineConfig, ModelFiles, Provider, RecognizeOptions, det::DetParams, det::SideLimit,
+    Engine, EngineConfig, ModelFiles, Provider, RecognizeOptions, det::DetParams,
     det::det_input_size, imgproc::RgbImage,
 };
 
