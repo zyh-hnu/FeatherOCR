@@ -41,6 +41,9 @@ pub struct DetParams {
     pub max_candidates: usize,
     /// 文本框最短边小于该值（检测图坐标）则丢弃。
     pub min_size: f32,
+    /// 过滤后（原图坐标）矩形面积小于该值（平方像素）则丢弃。
+    /// 用于剔除极小噪点（探针实测：真文本最小面积约 190，噪声低至 75）。
+    pub min_area: f32,
 }
 
 impl Default for DetParams {
@@ -52,6 +55,7 @@ impl Default for DetParams {
             unclip_ratio: 1.5,
             max_candidates: 300,
             min_size: 3.0,
+            min_area: 150.0,
         }
     }
 }
@@ -212,6 +216,9 @@ pub fn decode_db(
         let Some(rect_orig) = geom::min_area_rect(&geom::convex_hull(&corners)) else {
             continue;
         };
+        if rect_orig.width * rect_orig.height < p.min_area {
+            continue;
+        }
         out.push(DetBox { rect: rect_orig, score });
     }
     out.sort_by(|a, b| {

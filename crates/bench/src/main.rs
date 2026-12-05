@@ -70,6 +70,9 @@ struct Args {
     /// 启用文本行方向分类
     #[arg(long)]
     cls: bool,
+    /// 单字符框置信度过滤阈值（0 = 关闭；默认 0.80，用于过滤图标误检）
+    #[arg(long, default_value_t = 0.80)]
+    single_char_min_conf: f32,
     /// 关闭中西文边界补空格（默认开启，用于对比）
     #[arg(long)]
     no_cjk_spaces: bool,
@@ -182,10 +185,11 @@ fn load_rgb(path: &Path) -> Result<RgbImage> {
 fn ground_truth(png: &Path) -> Option<Vec<String>> {
     let txt = png.with_extension("txt");
     let text = std::fs::read_to_string(txt).ok()?;
+    // 与 model_screenshots.rs 的 parse_gt 一致：跳过 `#` 注释行（含 `# cer_max=`）。
     let lines: Vec<String> = text
         .lines()
         .map(|l| l.trim_end_matches(['\r']).trim().to_owned())
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .collect();
     Some(lines)
 }
@@ -333,6 +337,7 @@ fn main() -> Result<()> {
         },
         use_cls: args.cls,
         insert_cjk_spaces: !args.no_cjk_spaces,
+        single_char_min_conf: args.single_char_min_conf,
         rec: RecOptions {
             max_width: args.rec_max_width.unwrap_or(RecOptions::default().max_width),
             batch_size: args.rec_batch.unwrap_or(RecOptions::default().batch_size),

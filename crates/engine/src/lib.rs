@@ -80,6 +80,10 @@ pub struct RecognizeOptions {
     pub rec: RecOptions,
     /// 是否在中西文边界补空格（见 `post` 模块）。
     pub insert_cjk_spaces: bool,
+    /// 单字符识别结果的最低置信度：解码为单个字符且置信度低于该值时丢弃
+    /// （图标噪声常被识别为单个低置信度字符；探针实测真单字符置信度 ≥ 0.95，见 docs/benchmark.md 弱点 1）。
+    /// 0.0 = 不过滤。
+    pub single_char_min_conf: f32,
 }
 
 impl Default for RecognizeOptions {
@@ -89,6 +93,7 @@ impl Default for RecognizeOptions {
             use_cls: false,
             rec: RecOptions::default(),
             insert_cjk_spaces: true,
+            single_char_min_conf: 0.80,
         }
     }
 }
@@ -288,8 +293,21 @@ impl Engine {
         let order = layout::reading_order(&rects);
         let mut boxes: Vec<TextBox> = Vec::with_capacity(order.len());
         let mut text_out = String::new();
-        for (n, &i) in order.iter().enumerate() {
+        let mut out_n = 0usize;
+        for &i in &order {
             let line = &lines[i];
+            // 噪声框过滤（探针实测，见 docs/benchmark.md 弱点 1）：
+            // - 识别为空文本的框（图标/纯噪点）直接丢弃；
+            // - 单字符且置信度 < single_char_min_conf 判为图标误检（真单字符数字徽标置信度 ≥ 0.96）。
+            if line.text.is_empty() {
+                continue;
+            }
+            if opts.single_char_min_conf > 0.0
+                && line.text.chars().count() == 1
+                && line.confidence < opts.single_char_min_conf
+            {
+                continue;
+            }
             let line_text = if opts.insert_cjk_spaces {
                 post::insert_cjk_ascii_spaces(&line.text)
             } else {
@@ -300,10 +318,11 @@ impl Engine {
                 text: line_text.clone(),
                 confidence: line.confidence,
             });
-            if n > 0 {
+            if out_n > 0 {
                 text_out.push('\n');
             }
             text_out.push_str(&line_text);
+            out_n += 1;
         }
         let t5 = Instant::now();
         let ms = det::ms;
