@@ -22,6 +22,8 @@ use crate::worker::{Trigger, WorkItem, WorkerEvent};
 /// 识别结果的展示视图。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
+    /// 首次使用引导（三步）。
+    Onboarding,
     Result,
     Settings,
 }
@@ -94,6 +96,7 @@ impl Controller {
         let hotkey_text = crate::hotkey::spawn(&config.hotkey, tx_hotkey)?;
 
         let (tx_ctrl, rx_ctrl) = std::sync::mpsc::channel::<SelectionDone>();
+        let initial_view = if config.onboarded { View::Result } else { View::Onboarding };
         let registered = hotkey_text.clone();
         let status = match &registered {
             Some(text) => format!("就绪 · 按 {text} 截图"),
@@ -107,7 +110,7 @@ impl Controller {
             result: Mutex::new(String::new()),
             timing_text: Mutex::new(String::new()),
             error_hint: Mutex::new(None),
-            view: Mutex::new(View::Result),
+            view: Mutex::new(initial_view),
             selecting: AtomicBool::new(false),
             hotkey_at: Mutex::new(None),
             quit: AtomicBool::new(false),
@@ -404,6 +407,16 @@ impl Controller {
 
     pub fn save_config(&self) -> anyhow::Result<()> {
         self.config.lock().unwrap().save()
+    }
+
+    /// 完成首次引导：标记已引导、持久化并跳到结果页。
+    pub fn finish_onboarding(&self) {
+        {
+            let mut cfg = self.config.lock().unwrap();
+            cfg.onboarded = true;
+            let _ = cfg.save();
+        }
+        *self.view.lock().unwrap() = View::Result;
     }
 
     // ---------- 版本更新 ----------

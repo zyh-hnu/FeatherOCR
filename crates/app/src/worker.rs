@@ -27,6 +27,8 @@ pub enum Trigger {
     Hotkey,
     TrayMenu,
     TrayDoubleClick,
+    /// 首次使用引导中的「现在截图试试」。
+    Onboarding,
     /// 结果窗口的"重新截图"按钮。
     ResultWindow,
     /// 调试自检（FEATHEROCR_BENCH_ONCE 的自动抓屏）。
@@ -39,6 +41,7 @@ impl Trigger {
             Self::Hotkey => "hotkey",
             Self::TrayMenu => "tray_menu",
             Self::TrayDoubleClick => "tray_double",
+            Self::Onboarding => "onboarding",
             Self::ResultWindow => "result_window",
             Self::Bench => "bench",
         }

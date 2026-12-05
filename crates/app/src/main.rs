@@ -33,6 +33,7 @@ use state::{Controller, MENU_CAPTURE, MENU_QUIT, MENU_SETTINGS, Shared, UpdateSt
 use tray_icon::TrayIcon;
 use tray_icon::menu::{Menu, MenuId, MenuItem};
 use tray_loop::TrayOutcome;
+use worker::Trigger;
 
 use crate::config::Config;
 
@@ -58,7 +59,14 @@ fn run() -> Result<()> {
         tracing::warn!("读取配置失败，使用默认值：{err}");
         Config::default()
     });
-    let _instance = single_instance::acquire().context("FeatherOCR 已在运行")?;
+    let _instance = match single_instance::acquire() {
+        Ok(g) => g,
+        Err(err) => {
+            // 双开时图形提示（而不是只在控制台打印）
+            show_already_running();
+            return Err(err);
+        }
+    };
     let ctrl: Shared = Arc::new(Controller::new(config)?);
     // 启动时后台检查更新（仅在配置了更新源且开启自动检查时）。
     // 注意：先读配置并释放锁再触发——check_update 内部会再次读配置，持锁调用会死锁。
@@ -158,7 +166,8 @@ fn run_gui_session(ctrl: &Shared) -> Result<()> {
             let auto_close_at = std::env::var_os("FEATHEROCR_BENCH_ONCE")
                 .is_some()
                 .then(|| Instant::now() + Duration::from_millis(1500));
-            Ok(Box::new(FeatherApp { ctrl, auto_close_at }) as Box<dyn eframe::App>)
+            Ok(Box::new(FeatherApp { ctrl, auto_close_at, onboard_step: 0 })
+                as Box<dyn eframe::App>)
         }),
     )
     .map_err(|err| anyhow::anyhow!("界面运行失败：{err}"))
@@ -168,6 +177,8 @@ fn run_gui_session(ctrl: &Shared) -> Result<()> {
 struct FeatherApp {
     ctrl: Shared,
     auto_close_at: Option<Instant>,
+    /// 引导当前步骤（0..3）。
+    onboard_step: usize,
 }
 
 impl FeatherApp {
@@ -188,10 +199,26 @@ impl FeatherApp {
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new(hint)
+                        egui::RichText::new(&hint)
                             .size(13.0)
                             .color(egui::Color32::from_rgb(255, 214, 190)),
                     );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("打开日志目录").clicked() {
+                            let dir = crate::logging::log_dir().unwrap_or_else(|_| {
+                                std::path::PathBuf::from(
+                                    std::env::var("APPDATA").unwrap_or_default(),
+                                )
+                            });
+                            let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                        }
+                        if ui.button("复制错误信息").clicked()
+                            && let Ok(mut cb) = arboard::Clipboard::new()
+                        {
+                            let _ = cb.set_text(hint.clone());
+                        }
+                    });
                 });
             ui.add_space(10.0);
         }
@@ -237,6 +264,107 @@ impl FeatherApp {
                 }
             });
         });
+    }
+
+    /// 首次使用引导：三步（欢迎 → 快捷键 → 试截图）。完成后持久化并进入结果页。
+    fn ui_onboarding(&mut self, ui: &mut egui::Ui) {
+        let hotkey = self.ctrl.hotkey_text.lock().unwrap().clone();
+        let step = self.onboard_step;
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::same(28)))
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("FeatherOCR").strong().size(30.0));
+                    ui.label(egui::RichText::new("截图取字 · 框选即复制").weak().size(15.0));
+                    ui.add_space(24.0);
+                    // 步骤点
+                    ui.horizontal(|ui| {
+                        for i in 0..3 {
+                            let on = i == step;
+                            let dot = egui::RichText::new("●")
+                                .size(12.0)
+                                .color(if on {
+                                    egui::Color32::from_rgb(84, 160, 255)
+                                } else {
+                                    egui::Color32::from_rgb(90, 95, 105)
+                                });
+                            ui.label(dot);
+                            if i < 2 {
+                                ui.add_space(10.0);
+                            }
+                        }
+                    });
+                    ui.add_space(20.0);
+                });
+
+                let card = egui::Frame::group(ui.style())
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(18));
+                card.show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    match step {
+                        0 => {
+                            ui.label(egui::RichText::new("欢迎使用").strong().size(17.0));
+                            ui.add_space(8.0);
+                            ui.label(
+                                "FeatherOCR 是一款轻量截图取字工具：框选屏幕上任意的文字区域，\
+                                 自动识别并把文字复制到剪贴板。整个过程本地完成，不联网。",
+                            );
+                            ui.add_space(8.0);
+                            ui.label("下一步：确认你的快捷键。");
+                        }
+                        1 => {
+                            ui.label(egui::RichText::new("快捷键").strong().size(17.0));
+                            ui.add_space(8.0);
+                            match &hotkey {
+                                Some(k) => {
+                                    ui.label(format!("实际生效的快捷键：{k}"));
+                                    ui.add_space(6.0);
+                                    ui.label("被占用时程序会自动回退到 Ctrl+Alt+F9 / F9。也可以在设置页修改。");
+                                }
+                                None => {
+                                    ui.label("没有可用的全局快捷键（候选均被占用）。");
+                                    ui.add_space(6.0);
+                                    ui.label("请用托盘菜单或双击托盘图标触发截图；稍后可在设置页自行配置。");
+                                }
+                            }
+                        }
+                        _ => {
+                            ui.label(egui::RichText::new("试试看").strong().size(17.0));
+                            ui.add_space(8.0);
+                            ui.label("按快捷键（或托盘菜单/双击托盘图标）框选一段文字，识别结果会自动复制。");
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("现在截图试试").clicked() {
+                                    self.ctrl.start_selection(Trigger::Onboarding);
+                                }
+                                ui.label(egui::RichText::new("识别结果会显示在下个页面。").weak().small());
+                            });
+                        }
+                    }
+                });
+
+                ui.add_space(20.0);
+                ui.horizontal(|ui| {
+                    if step > 0 && ui.button("上一步").clicked() {
+                        self.onboard_step -= 1;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if step < 2 {
+                            if ui.add(egui::Button::new("下一步").fill(ACCENT)).clicked() {
+                                self.onboard_step += 1;
+                            }
+                        } else if ui
+                            .add(egui::Button::new("完成").fill(ACCENT))
+                            .clicked()
+                        {
+                            self.ctrl.finish_onboarding();
+                        }
+                    });
+                });
+            });
     }
 
     fn ui_settings(&self, ui: &mut egui::Ui) {
@@ -568,6 +696,7 @@ impl eframe::App for FeatherApp {
             ui.add_space(12.0);
             let view = *self.ctrl.view.lock().unwrap();
             match view {
+                View::Onboarding => self.ui_onboarding(ui),
                 View::Result => self.ui_result(ui),
                 View::Settings => self.ui_settings(ui),
             }
@@ -576,6 +705,23 @@ impl eframe::App for FeatherApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = self.ctrl.save_config();
+    }
+}
+
+/// 双开提示：弹原生消息框（避免用户以为程序没反应）。
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn show_already_running() {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
+    use windows::core::w;
+    // SAFETY: 静态字符串消息框，标准 Win32 用法。
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            w!("FeatherOCR 已在运行。"),
+            w!("FeatherOCR"),
+            MB_OK | MB_ICONINFORMATION,
+        );
     }
 }
 

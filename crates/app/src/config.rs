@@ -31,6 +31,8 @@ pub struct Config {
     pub update_url: String,
     /// 启动时在后台自动检查更新（仅当 update_url 非空）。
     pub auto_check_update: bool,
+    /// 是否已完成首次使用引导（false 时启动显示 3 步引导）。
+    pub onboarded: bool,
 }
 
 impl Default for Config {
@@ -46,6 +48,7 @@ impl Default for Config {
             usage_log: true,
             update_url: String::new(),
             auto_check_update: false,
+            onboarded: false,
         }
     }
 }
