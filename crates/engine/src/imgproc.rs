@@ -73,6 +73,58 @@ pub fn bgra_to_rgb(width: u32, height: u32, stride: u32, bgra: &[u8]) -> RgbImag
     RgbImage { width, height, data }
 }
 
+/// 从 BGRA 缓冲**直接双线性缩小并转 RGB**（单遍，不先分配全图 RGB）。
+///
+/// 供 `recognize_bgra` 的检测输入使用：省去「整图 RGB → 双线性缩小」的
+/// 一次全图中间分配与一遍整图遍历。输出为 `dst_width × dst_height` 的 RGB。
+/// 采样与 [`resize_bilinear`] 一致（半像素中心，边缘复制）。
+pub fn bgra_to_rgb_downscaled(
+    width: u32,
+    height: u32,
+    stride: u32,
+    bgra: &[u8],
+    dst_width: u32,
+    dst_height: u32,
+) -> RgbImage {
+    assert!(stride >= width * 4, "stride {stride} 必须 ≥ width*4 = {}", width * 4);
+    let (sw, sh) = (width as usize, height as usize);
+    let (dw, dh) = (dst_width as usize, dst_height as usize);
+    assert!(dw >= 1 && dh >= 1, "目标尺寸必须 ≥ 1，实际 {dst_width}x{dst_height}");
+    let need = if sh > 0 { (sh - 1) * stride as usize + sw * 4 } else { 0 };
+    assert!(bgra.len() >= need, "bgra 长度 {} 不足，至少需要 {need}", bgra.len());
+    let mut data = vec![0u8; dw * dh * 3];
+
+    let axis = |d: usize, s: usize, dst_len: usize| -> (usize, usize, f32) {
+        let sc = (d as f32 + 0.5) * s as f32 / dst_len as f32 - 0.5;
+        if sc <= 0.0 {
+            return (0, 1.min(s - 1), 0.0);
+        }
+        let i0 = (sc as usize).min(s - 1);
+        let fx = (sc - i0 as f32).clamp(0.0, 1.0);
+        (i0, (i0 + 1).min(s - 1), fx)
+    };
+    let xs: Vec<(usize, usize, f32)> = (0..dw).map(|d| axis(d, sw, dw)).collect();
+    let ys: Vec<(usize, usize, f32)> = (0..dh).map(|d| axis(d, sh, dh)).collect();
+    let stride = stride as usize;
+
+    for (dy, &(y0, y1, fy)) in ys.iter().enumerate() {
+        let (ra, rb) = (y0 * stride, y1 * stride);
+        for (dx, &(x0, x1, fx)) in xs.iter().enumerate() {
+            let (ca, cb) = (x0 * 4, x1 * 4);
+            let o = (dy * dw + dx) * 3;
+            // 通道映射：输出 RGB 的 R/G/B ← 源 BGRA 的索引 2/1/0。
+            for (c, src_c) in [2usize, 1, 0].into_iter().enumerate() {
+                let top =
+                    bgra[ra + ca + src_c] as f32 * (1.0 - fx) + bgra[ra + cb + src_c] as f32 * fx;
+                let bot =
+                    bgra[rb + ca + src_c] as f32 * (1.0 - fx) + bgra[rb + cb + src_c] as f32 * fx;
+                data[o + c] = (top * (1.0 - fy) + bot * fy + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    RgbImage { width: dst_width, height: dst_height, data }
+}
+
 /// 双线性缩放，等价于 OpenCV `INTER_LINEAR`（半像素中心，边缘复制）。
 ///
 /// 注意：缩小超过 2 倍时仍是普通双线性（有轻微走样），对本项目可接受；如需更高质量可换成面积滤波。
@@ -263,6 +315,25 @@ mod tests {
     #[should_panic(expected = "不足")]
     fn bgra_to_rgb_short_buffer_panics() {
         bgra_to_rgb(2, 2, 8, &[0; 12]);
+    }
+
+    #[test]
+    fn bgra_to_rgb_downscaled_matches_two_step() {
+        // 融合函数应与「先 bgra_to_rgb 再 resize_bilinear」逐字节一致
+        let (w, h, stride) = (37u32, 23u32, 37 * 4 + 8); // 带行填充
+        let mut bgra = Vec::with_capacity((stride * h) as usize);
+        for y in 0..h {
+            for x in 0..stride {
+                let v = ((y * 17 + x * 29) % 256) as u8;
+                bgra.push(v);
+            }
+        }
+        let rgb = bgra_to_rgb(w, h, stride, &bgra);
+        for (dw, dh) in [(32u32, 16u32), (16, 32), (37, 23), (64, 40)] {
+            let fused = bgra_to_rgb_downscaled(w, h, stride, &bgra, dw, dh);
+            let two_step = resize_bilinear(&rgb, dw, dh);
+            assert_eq!(fused, two_step, "缩小到 {dw}x{dh} 应等价");
+        }
     }
 
     #[test]

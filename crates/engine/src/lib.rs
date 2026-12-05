@@ -264,6 +264,9 @@ impl Engine {
     }
 
     /// 识别 Windows 屏幕捕获格式的 BGRA 图像。
+    ///
+    /// 检测输入直接从 BGRA 缓冲双线性缩小（省一次全图 RGB 中间分配与一遍整图遍历）；
+    /// 识别（内容）路径仍使用完整 RGB 图以获得最佳小字精度。
     pub fn recognize_bgra(
         &mut self,
         width: u32,
@@ -273,13 +276,27 @@ impl Engine {
         opts: &RecognizeOptions,
     ) -> Result<OcrResult> {
         let rgb = imgproc::bgra_to_rgb(width, height, stride, bgra);
-        self.recognize_rgb(&rgb, opts)
+        let (rw, rh) = det::det_input_size(width, height, opts.det.limit);
+        let det_rgb = imgproc::bgra_to_rgb_downscaled(width, height, stride, bgra, rw, rh);
+        self.recognize_inner(&rgb, Some(&det_rgb), width, height, opts)
     }
 
     /// 识别一张 RGB 图像。首次调用会加载模型。
     pub fn recognize_rgb(
         &mut self,
         image: &imgproc::RgbImage,
+        opts: &RecognizeOptions,
+    ) -> Result<OcrResult> {
+        self.recognize_inner(image, None, 0, 0, opts)
+    }
+
+    /// 识别核心；`det_pre` 提供时检测跳过内部缩放（尺寸已由调用方生成）。
+    fn recognize_inner(
+        &mut self,
+        image: &imgproc::RgbImage,
+        det_pre: Option<&imgproc::RgbImage>,
+        src_width: u32,
+        src_height: u32,
         opts: &RecognizeOptions,
     ) -> Result<OcrResult> {
         let t0 = Instant::now();
@@ -290,7 +307,10 @@ impl Engine {
             anyhow::bail!("模型加载后仍不可用");
         };
 
-        let (dets, det_t) = l.det.run(image, &opts.det)?;
+        let (dets, det_t) = match det_pre {
+            Some(det_img) => l.det.run_scaled(det_img, src_width, src_height, &opts.det, None)?,
+            None => l.det.run(image, &opts.det)?,
+        };
         let rects: Vec<geom::RotatedRect> = dets.iter().map(|d| d.rect).collect();
 
         let t2 = Instant::now();

@@ -111,10 +111,26 @@ impl Detector {
     ) -> Result<(Vec<DetBox>, DetTiming)> {
         anyhow::ensure!(!image.is_empty(), "检测输入图像为空");
         let (rw, rh) = det_input_size(image.width, image.height, params.limit);
-
         let t0 = Instant::now();
         let resized = imgproc::resize_bilinear(image, rw, rh);
-        let data = imgproc::to_chw_normalized(&resized, 1.0 / 255.0, DET_MEAN, DET_STD);
+        self.run_scaled(&resized, image.width, image.height, params, Some(t0))
+    }
+
+    /// 检测输入已就绪（`det_image` 尺寸即 det 输入尺寸）时直接推理。
+    ///
+    /// `src_width/src_height` 为原图尺寸（用于把检测框坐标映射回原图）；
+    /// `t_pre` 提供时计为预处理开始时刻（外部已含缩放耗时）。
+    pub fn run_scaled(
+        &mut self,
+        det_image: &RgbImage,
+        src_width: u32,
+        src_height: u32,
+        params: &DetParams,
+        t_pre: Option<Instant>,
+    ) -> Result<(Vec<DetBox>, DetTiming)> {
+        let t0 = t_pre.unwrap_or_else(Instant::now);
+        let (rw, rh) = (det_image.width, det_image.height);
+        let data = imgproc::to_chw_normalized(det_image, 1.0 / 255.0, DET_MEAN, DET_STD);
         let input =
             Tensor::from_array(([1usize, 3, rh as usize, rw as usize], data.into_boxed_slice()))?;
         let t1 = Instant::now();
@@ -132,8 +148,8 @@ impl Detector {
             probs,
             rw as usize,
             rh as usize,
-            image.width as f32 / rw as f32,
-            image.height as f32 / rh as f32,
+            src_width as f32 / rw as f32,
+            src_height as f32 / rh as f32,
             params,
         );
         let t3 = Instant::now();
