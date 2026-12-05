@@ -133,19 +133,32 @@ fn paint() {
                 let _ = BitBlt(b, l, t, sw, sh, Some(state.mem_dc), l, t, SRCCOPY);
 
                 // 4) 边框：**空画刷**（GDI Rectangle 会用当前画刷填充矩形内部，
-                //    默认白刷子会把选区内容整个涂掉）+ 2px 青色边框，清晰不糊内容。
+                //    默认白刷子会把选区内容整个涂掉）+ 2px 羽毛蓝边框（与应用强调色
+                //    rgb(84,160,255) 一致，COLORREF 按 BGR 排布），清晰不糊内容。
                 let null_brush = GetStockObject(NULL_BRUSH);
                 let old_brush = SelectObject(b, null_brush);
                 let pen =
-                    CreatePen(windows::Win32::Graphics::Gdi::PS_SOLID, 2, COLORREF(0x00FF_FF00)); // 青色
+                    CreatePen(windows::Win32::Graphics::Gdi::PS_SOLID, 2, COLORREF(0x00FF_A054)); // 羽毛蓝
                 let old_pen = SelectObject(b, pen.into());
                 let _ = Rectangle(b, l, t, r, bt);
+                // 5) 四角手柄：与边框同色的小方块，选区边界一眼可辨；选区太小时不画，
+                //    避免糊成一团（手柄只画在 buf_dc 上，不进识别用的冻结位图）。
+                if sw >= 24 && sh >= 24 {
+                    let handle_brush = CreateSolidBrush(COLORREF(0x00FF_A054));
+                    let prev_brush = SelectObject(b, handle_brush.into());
+                    const H: i32 = 4; // 手柄半边长（8×8）
+                    for (cx, cy) in [(l, t), (r, t), (l, bt), (r, bt)] {
+                        let _ = Rectangle(b, cx - H, cy - H, cx + H, cy + H);
+                    }
+                    SelectObject(b, prev_brush);
+                    let _ = DeleteObject(handle_brush.into());
+                }
                 SelectObject(b, old_pen);
                 let _ = DeleteObject(pen.into());
                 SelectObject(b, old_brush);
             }
 
-            // 5) 一次性上屏（唯一一次屏幕写入）。
+            // 6) 一次性上屏（唯一一次屏幕写入）。
             let _ = BitBlt(hdc, 0, 0, w, h, Some(b), 0, 0, SRCCOPY);
             let _ = EndPaint(state.hwnd, &ps);
         }

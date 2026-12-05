@@ -194,7 +194,7 @@ impl FeatherApp {
                     ui.set_min_width(ui.available_width());
                     ui.label(
                         egui::RichText::new("⚠ 无法识别")
-                            .strong()
+                            .font(bold(14.0))
                             .color(egui::Color32::from_rgb(255, 168, 150)),
                     );
                     ui.add_space(4.0);
@@ -222,23 +222,30 @@ impl FeatherApp {
                 });
             ui.add_space(10.0);
         }
-        // ---- 识别结果：深底编辑框（自带 extreme_bg 底色与圆角）----
+        // ---- 识别结果：深底编辑框（extreme_bg 底色、10px 圆角、14/12 内边距；15px 正文）----
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             let mut text = self.ctrl.result.lock().unwrap().clone();
-            ui.add(
-                egui::TextEdit::multiline(&mut text)
-                    .desired_rows(14)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("识别结果会显示在这里，可选中复制"),
-            );
+            egui::Frame::default()
+                .fill(ui.style().visuals.extreme_bg_color)
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(14, 12))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut text)
+                            .desired_rows(14)
+                            .desired_width(f32::INFINITY)
+                            .font(egui::FontId::new(15.0, egui::FontFamily::Proportional))
+                            .hint_text("识别结果会显示在这里，可选中复制"),
+                    );
+                });
             *self.ctrl.result.lock().unwrap() = text;
         });
         ui.add_space(10.0);
         // ---- 操作条：主按钮（强调色）+ 次按钮 + 耗时 ----
         ui.horizontal(|ui| {
             let capture = egui::Button::new(
-                egui::RichText::new("重新截图").strong().size(15.0).color(egui::Color32::WHITE),
+                egui::RichText::new("重新截图").font(bold(15.0)).color(egui::Color32::WHITE),
             )
             .fill(ACCENT)
             .corner_radius(egui::CornerRadius::same(8));
@@ -262,6 +269,8 @@ impl FeatherApp {
                 } else {
                     ui.label(egui::RichText::new(&timing).weak().small());
                 }
+                let chars = self.ctrl.result.lock().unwrap().chars().count();
+                ui.label(egui::RichText::new(format!("{chars} 字")).weak().small());
             });
         });
     }
@@ -276,7 +285,7 @@ impl FeatherApp {
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new("FeatherOCR").strong().size(30.0));
+                    ui.label(egui::RichText::new("FeatherOCR").font(bold(30.0)));
                     ui.label(egui::RichText::new("截图取字 · 框选即复制").weak().size(15.0));
                     ui.add_space(24.0);
                     // 步骤点
@@ -306,7 +315,7 @@ impl FeatherApp {
                     ui.set_min_width(ui.available_width());
                     match step {
                         0 => {
-                            ui.label(egui::RichText::new("欢迎使用").strong().size(17.0));
+                            ui.label(egui::RichText::new("欢迎使用").font(bold(17.0)));
                             ui.add_space(8.0);
                             ui.label(
                                 "FeatherOCR 是一款轻量截图取字工具：框选屏幕上任意的文字区域，\
@@ -316,7 +325,7 @@ impl FeatherApp {
                             ui.label("下一步：确认你的快捷键。");
                         }
                         1 => {
-                            ui.label(egui::RichText::new("快捷键").strong().size(17.0));
+                            ui.label(egui::RichText::new("快捷键").font(bold(17.0)));
                             ui.add_space(8.0);
                             match &hotkey {
                                 Some(k) => {
@@ -332,7 +341,7 @@ impl FeatherApp {
                             }
                         }
                         _ => {
-                            ui.label(egui::RichText::new("试试看").strong().size(17.0));
+                            ui.label(egui::RichText::new("试试看").font(bold(17.0)));
                             ui.add_space(8.0);
                             ui.label("按快捷键（或托盘菜单/双击托盘图标）框选一段文字，识别结果会自动复制。");
                             ui.add_space(12.0);
@@ -353,11 +362,27 @@ impl FeatherApp {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if step < 2 {
-                            if ui.add(egui::Button::new("下一步").fill(ACCENT)).clicked() {
+                            if ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new("下一步")
+                                        .font(bold(14.0))
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(ACCENT),
+                            )
+                            .clicked()
+                            {
                                 self.onboard_step += 1;
                             }
                         } else if ui
-                            .add(egui::Button::new("完成").fill(ACCENT))
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("完成")
+                                        .font(bold(14.0))
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(ACCENT),
+                            )
                             .clicked()
                         {
                             self.ctrl.finish_onboarding();
@@ -386,7 +411,7 @@ impl FeatherApp {
                 .inner_margin(egui::Margin::same(16))
                 .show(ui, |ui| {
                     card(ui);
-                    ui.label(egui::RichText::new("全局快捷键").strong().size(14.0));
+                    ui.label(egui::RichText::new("全局快捷键").font(bold(14.0)));
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(&mut hotkey).desired_width(200.0));
@@ -413,7 +438,7 @@ impl FeatherApp {
                 .inner_margin(egui::Margin::same(16))
                 .show(ui, |ui| {
                     card(ui);
-                    ui.label(egui::RichText::new("行为").strong().size(14.0));
+                    ui.label(egui::RichText::new("行为").font(bold(14.0)));
                     ui.add_space(2.0);
                     let mut auto_copy = cfg.auto_copy;
                     if ui.checkbox(&mut auto_copy, "识别完成后自动复制到剪贴板").changed() {
@@ -466,7 +491,7 @@ impl FeatherApp {
                 .inner_margin(egui::Margin::same(16))
                 .show(ui, |ui| {
                     card(ui);
-                    ui.label(egui::RichText::new("推理设备").strong().size(14.0));
+                    ui.label(egui::RichText::new("推理设备").font(bold(14.0)));
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         ui.selectable_value(&mut cfg.provider, "cpu".into(), "CPU（默认）");
@@ -490,7 +515,7 @@ impl FeatherApp {
                 .inner_margin(egui::Margin::same(16))
                 .show(ui, |ui| {
                     card(ui);
-                    ui.label(egui::RichText::new("空闲卸载模型").strong().size(14.0));
+                    ui.label(egui::RichText::new("空闲卸载模型").font(bold(14.0)));
                     ui.add_space(2.0);
                     let mut idle = cfg.idle_unload_secs as f32;
                     if ui.add(egui::Slider::new(&mut idle, 0.0..=600.0).integer().text("秒")).changed()
@@ -530,7 +555,7 @@ impl FeatherApp {
                 .show(ui, |ui| {
                     card(ui);
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("软件更新").strong().size(14.0));
+                        ui.label(egui::RichText::new("软件更新").font(bold(14.0)));
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
@@ -650,7 +675,7 @@ impl eframe::App for FeatherApp {
         egui::CentralPanel::default().frame(panel).show(ui, |ui| {
             // ---- 标题行：应用名 + 版本 | 收起 ----
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("FeatherOCR").strong().size(21.0));
+                ui.label(egui::RichText::new("FeatherOCR").font(bold(21.0)));
                 ui.label(
                     egui::RichText::new(format!("v{}", featherocr_engine::VERSION)).weak().small(),
                 );
@@ -728,6 +753,14 @@ fn show_already_running() {
 /// 强调色（羽毛蓝）：主按钮、选中页签、链接与文本选区。
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(84, 160, 255);
 
+/// 粗体字族（微软雅黑 TTC face 1，见 fonts::install）。
+///
+/// `RichText::strong()` 只加深颜色、不换字重——常规面下标题和正文一样粗，层级全靠
+/// 字号撑。标题/主按钮用这个才真粗；同一文件映射，物理页共享，不涨内存、不拖启动。
+fn bold(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("featherocr-cjk-bold".into()))
+}
+
 /// 深色主题微调：更沉的底色、细边框、统一圆角、按钮底色与文字对比。
 fn apply_visuals(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
@@ -740,8 +773,10 @@ fn apply_visuals(ctx: &egui::Context) {
     // 分组边框：细而低调
     v.widgets.noninteractive.bg_stroke =
         egui::Stroke::new(1.0, egui::Color32::from_rgb(42, 46, 54));
-    // 统一圆角
-    let round = egui::CornerRadius::same(7);
+    // 次按钮/输入框的常态描边：静止时也有清晰边界
+    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(48, 53, 62));
+    // 统一圆角（8px：与主按钮/页签一致）
+    let round = egui::CornerRadius::same(8);
     v.widgets.noninteractive.corner_radius = round;
     v.widgets.inactive.corner_radius = round;
     v.widgets.hovered.corner_radius = round;
@@ -772,7 +807,7 @@ fn tab(ui: &mut egui::Ui, text: &str, active: bool) -> bool {
     let color = if active { egui::Color32::WHITE } else { egui::Color32::from_rgb(175, 182, 193) };
     let mut text = egui::RichText::new(text).color(color).size(13.5);
     if active {
-        text = text.strong();
+        text = text.font(bold(13.5));
     }
     let button = egui::Button::new(text)
         .min_size(egui::vec2(0.0, 28.0))
