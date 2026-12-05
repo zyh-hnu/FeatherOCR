@@ -102,6 +102,34 @@ jobs:
       - name: 发布构建
         run: cargo build --workspace --release --locked
 
+  # 模型集成测试（合成夹具）：需要真实模型与 ONNX Runtime dll，本 job 负责准备。
+  # 真实截图数据集（test-data/screenshots）因隐私不入库，model_screenshots.rs 无数据时自动跳过。
+  model-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: 缓存模型权重
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: featherocr-models-${{ hashFiles('tools/fetch-models.ps1') }}
+      - name: 下载 ONNX Runtime CPU dll（与 vendor 版本一致）
+        shell: pwsh
+        run: |
+          $v = '1.32.0'
+          $zip = "onnxruntime-win-x64-$v.zip"
+          Invoke-WebRequest "https://github.com/microsoft/onnxruntime/releases/download/v$v/$zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath .
+          New-Item -ItemType Directory -Force -Path vendor/onnxruntime/cpu | Out-Null
+          Copy-Item "onnxruntime-win-x64-$v/lib/onnxruntime.dll" vendor/onnxruntime/cpu/
+      - name: 下载模型（存在则跳过）
+        shell: pwsh
+        run: powershell -NoProfile -File tools/fetch-models.ps1
+      - name: 模型集成测试（合成夹具，release；真实截图无数据自动跳过）
+        run: cargo test -p featherocr-engine --release -- --ignored model_
+
   # MSRV：与根 Cargo.toml 的 rust-version 保持一致（改版本时同步这里）
   msrv:
     runs-on: windows-latest
@@ -114,7 +142,7 @@ jobs:
 
   # ---- 收口：分支保护只需把 ci-ok 设为 required status check ----
   ci-ok:
-    needs: [unsafe, typos, machete, deny, fmt, clippy, test, docs, build, msrv]
+    needs: [unsafe, typos, machete, deny, fmt, clippy, test, docs, build, msrv, model-tests]
     if: always()
     runs-on: ubuntu-latest
     steps:

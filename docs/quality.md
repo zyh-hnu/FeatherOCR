@@ -11,8 +11,8 @@
 | rustfmt | 风格漂移、无意义的 diff 噪音 | `cargo fmt --all` | job `fmt` |
 | clippy `-D warnings` | 明显的坏味道、低效写法、错误倾向的 API 用法 | quality.ps1 ② | job `clippy` |
 | 单元 + 集成测试 | 算法回归（几何/解码/排版） | quality.ps1 ② | job `test` |
-| 模型测试（`#[ignore]`） | 识别准确率回归（合成夹具） | quality.ps1（本机有模型时） | 不进 CI（无模型/显卡） |
-| 真实截图测试（`model_real_screenshots`） | 真实屏幕内容的识别回归 | 同上；无数据集自动跳过 | 不进 CI |
+| 模型测试（`#[ignore]`） | 识别准确率回归（合成夹具） | quality.ps1（本机有模型时） | job `model-tests`（自动下载模型+ORT dll，缓存模型） |
+| 真实截图测试（`model_real_screenshots`） | 真实屏幕内容的识别回归 | 同上；无数据集自动跳过 | CI 中无数据集自动跳过（数据隐私不入库） |
 | unsafe 白名单 | unsafe 悄悄扩散到白名单之外 | quality.ps1 ① | job `unsafe` |
 | 文档构建 `-D warnings` | 坏掉的 intra-doc 链接、烂文档 | quality.ps1 ③ | job `docs` |
 | cargo-deny | 依赖漏洞（RustSec）、许可证不合规、通配符/来源异常 | quality.ps1 ④ | job `deny` + 每日 `audit.yml` |
