@@ -186,8 +186,8 @@ impl FeatherApp {
         // ---- 错误指引（模型/dll 缺失等）：暗红卡片 ----
         if let Some(hint) = self.ctrl.error_hint.lock().unwrap().clone() {
             egui::Frame::group(ui.style())
-                .fill(egui::Color32::from_rgb(64, 34, 30))
-                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(190, 92, 70)))
+                .fill(egui::Color32::from_rgb(253, 239, 237))
+                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(236, 174, 166)))
                 .corner_radius(egui::CornerRadius::same(10))
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
@@ -195,13 +195,13 @@ impl FeatherApp {
                     ui.label(
                         egui::RichText::new("⚠ 无法识别")
                             .font(bold(14.0))
-                            .color(egui::Color32::from_rgb(255, 168, 150)),
+                            .color(egui::Color32::from_rgb(196, 56, 44)),
                     );
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(&hint)
                             .size(13.0)
-                            .color(egui::Color32::from_rgb(255, 214, 190)),
+                            .color(egui::Color32::from_rgb(128, 60, 54)),
                     );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -598,7 +598,7 @@ impl FeatherApp {
                             ui.label(
                                 egui::RichText::new(format!("发现新版本 v{}", info.version))
                                     .strong()
-                                    .color(egui::Color32::from_rgb(106, 191, 111)),
+                                    .color(egui::Color32::from_rgb(46, 160, 67)),
                             );
                             if !info.notes.trim().is_empty() {
                                 ui.label(egui::RichText::new(&info.notes).weak().small());
@@ -617,7 +617,7 @@ impl FeatherApp {
                         UpdateState::Error(e) => {
                             ui.label(
                                 egui::RichText::new(format!("更新失败：{e}"))
-                                    .color(egui::Color32::from_rgb(235, 100, 92)),
+                                    .color(egui::Color32::from_rgb(214, 69, 58)),
                             );
                         }
                     }
@@ -761,20 +761,20 @@ fn bold(size: f32) -> egui::FontId {
     egui::FontId::new(size, egui::FontFamily::Name("featherocr-cjk-bold".into()))
 }
 
-/// 深色主题微调：更沉的底色、细边框、统一圆角、按钮底色与文字对比。
+/// 浅色主题微调：白底、浅灰层级、细边框、统一圆角、蓝色主按钮。
 fn apply_visuals(ctx: &egui::Context) {
-    let mut v = egui::Visuals::dark();
-    // 面板 / 分组 / 输入框三层底色，层次分明
-    v.panel_fill = egui::Color32::from_rgb(23, 25, 30);
-    v.faint_bg_color = egui::Color32::from_rgb(31, 34, 41);
-    v.extreme_bg_color = egui::Color32::from_rgb(15, 17, 21);
+    let mut v = egui::Visuals::light();
+    // 面板 / 分组 / 输入框三层底色，层次分明（极浅 → 浅 → 白）
+    v.panel_fill = egui::Color32::from_rgb(244, 246, 248);
+    v.faint_bg_color = egui::Color32::from_rgb(235, 238, 242);
+    v.extreme_bg_color = egui::Color32::from_rgb(255, 255, 255);
     v.hyperlink_color = ACCENT;
-    v.selection.bg_fill = egui::Color32::from_rgba_premultiplied(84, 160, 255, 90);
+    v.selection.bg_fill = egui::Color32::from_rgba_premultiplied(84, 160, 255, 70);
     // 分组边框：细而低调
     v.widgets.noninteractive.bg_stroke =
-        egui::Stroke::new(1.0, egui::Color32::from_rgb(42, 46, 54));
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(214, 218, 224));
     // 次按钮/输入框的常态描边：静止时也有清晰边界
-    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(48, 53, 62));
+    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(200, 205, 212));
     // 统一圆角（8px：与主按钮/页签一致）
     let round = egui::CornerRadius::same(8);
     v.widgets.noninteractive.corner_radius = round;
@@ -784,18 +784,18 @@ fn apply_visuals(ctx: &egui::Context) {
     v.widgets.open.corner_radius = round;
     v.window_corner_radius = egui::CornerRadius::same(12);
     v.menu_corner_radius = egui::CornerRadius::same(10);
-    // 按钮底色（常态→悬停→按下渐亮）与文字对比
-    v.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(41, 45, 53);
-    v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(50, 55, 65);
-    v.widgets.active.weak_bg_fill = egui::Color32::from_rgb(56, 62, 73);
-    v.widgets.inactive.fg_stroke.color = egui::Color32::from_rgb(222, 226, 234);
-    v.widgets.hovered.fg_stroke.color = egui::Color32::WHITE;
-    v.widgets.active.fg_stroke.color = egui::Color32::WHITE;
-    v.widgets.noninteractive.fg_stroke.color = egui::Color32::from_rgb(186, 192, 202);
-    ctx.set_theme(egui::ThemePreference::Dark);
+    // 按钮底色（常态→悬停→按下）与文字对比
+    v.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(255, 255, 255);
+    v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(229, 238, 250);
+    v.widgets.active.weak_bg_fill = egui::Color32::from_rgb(214, 228, 246);
+    v.widgets.inactive.fg_stroke.color = egui::Color32::from_rgb(38, 42, 48);
+    v.widgets.hovered.fg_stroke.color = egui::Color32::from_rgb(16, 20, 26);
+    v.widgets.active.fg_stroke.color = egui::Color32::from_rgb(10, 14, 20);
+    v.widgets.noninteractive.fg_stroke.color = egui::Color32::from_rgb(88, 94, 104);
+    ctx.set_theme(egui::ThemePreference::Light);
     ctx.set_visuals(v);
     // 间距与控件尺寸（0.37 起样式按主题作用域）
-    ctx.style_mut_of(egui::Theme::Dark, |s| {
+    ctx.style_mut_of(egui::Theme::Light, |s| {
         s.spacing.item_spacing = egui::vec2(10.0, 10.0);
         s.spacing.button_padding = egui::vec2(14.0, 7.0);
         s.spacing.interact_size = egui::vec2(8.0, 28.0);
@@ -804,7 +804,7 @@ fn apply_visuals(ctx: &egui::Context) {
 
 /// 分段页签里的一枚胶囊：选中的用强调色填充，未选中的透明融入容器。
 fn tab(ui: &mut egui::Ui, text: &str, active: bool) -> bool {
-    let color = if active { egui::Color32::WHITE } else { egui::Color32::from_rgb(175, 182, 193) };
+    let color = if active { egui::Color32::WHITE } else { egui::Color32::from_rgb(84, 90, 100) };
     let mut text = egui::RichText::new(text).color(color).size(13.5);
     if active {
         text = text.font(bold(13.5));
@@ -816,17 +816,17 @@ fn tab(ui: &mut egui::Ui, text: &str, active: bool) -> bool {
     ui.add(button).clicked()
 }
 
-/// 状态圆点颜色：红=出错，黄=进行中，绿=完成/就绪，灰=其他。
+/// 状态圆点颜色：红=出错，黄=进行中，绿=完成/就绪，灰=其他（浅底加深保证可见）。
 fn status_color(status: &str) -> egui::Color32 {
     if status.contains("失败") || status.contains("错误") {
-        egui::Color32::from_rgb(235, 100, 92)
+        egui::Color32::from_rgb(214, 69, 58)
     } else if status.contains("选区中") || status.contains("识别中") {
-        egui::Color32::from_rgb(240, 176, 66)
+        egui::Color32::from_rgb(218, 140, 30)
     } else if status.contains("完成") || status.contains("就绪") || status.contains("已复制")
     {
-        egui::Color32::from_rgb(106, 191, 111)
+        egui::Color32::from_rgb(46, 160, 67)
     } else {
-        egui::Color32::from_rgb(150, 156, 165)
+        egui::Color32::from_rgb(120, 126, 136)
     }
 }
 
