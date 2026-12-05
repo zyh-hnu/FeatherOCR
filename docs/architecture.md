@@ -20,7 +20,6 @@
 
 旁路：
   crates/bench         依赖 engine，命令行跑基准，不进发布包
-  crates/umi-bridge    依赖 engine，说 Umi-OCR 插件协议，阶段 1 过渡用
 ```
 
 依赖只能向下，不能反向：`engine` 不知道界面的存在，`capture` 不知道 OCR 的存在。
@@ -38,7 +37,7 @@ pub struct OcrResult { pub blocks: Vec<TextBlock>, pub text: String, pub elapsed
 
 ## 设计约束
 
-1. **图片不编码**：像素缓冲直达引擎，禁止出现 PNG/JPG 编码、base64、临时文件（`umi-bridge` 例外，那是协议要求）。
+1. **图片不编码**：像素缓冲直达引擎，禁止出现 PNG/JPG 编码、base64、临时文件。
 2. **内存有上限**：模型空闲一段时间后卸载；限制 ORT 线程数（默认不超过物理核心数）；大屏截图分块处理时复用缓冲区。
 3. **界面不卡**：捕获在捕获线程、推理在工作线程、界面只做绘制；任何耗时操作不得在主线程同步等待。
 4. **unsafe 集中且受白名单管控**：四个 crate 根都 `#![deny(unsafe_code)]`；确实要碰

@@ -202,14 +202,28 @@ impl Engine {
     }
 
     /// 加载模型（已加载时不做任何事）。
-    pub fn load(&mut self) -> Result<()> {
-        if self.loaded.is_some() {
+    ///
+    /// `use_cls`：false 时不加载/不创建方向分类会话（截图文字基本为正，默认关闭，
+    /// 见 docs/decisions/0006）；省一次模型加载与内存。若已加载且后续第一次需要 cls，
+    /// 则补建 cls 会话。
+    pub fn load(&mut self, use_cls: bool) -> Result<()> {
+        if let Some(loaded) = self.loaded.as_mut() {
+            if use_cls
+                && loaded.cls.is_none()
+                && let (Some(name), Some(runtime)) =
+                    (&self.config.models.cls, self.runtime.as_ref())
+            {
+                loaded.cls =
+                    Some(cls::Classifier::new(runtime.load_model(&self.config.model_path(name))?));
+            }
             return Ok(());
         }
         let cfg = &self.config;
         // 先检查文件，再初始化运行时：模型缺失时给出明确错误，且不触碰 ONNX Runtime
         let mut required = vec![&cfg.models.det, &cfg.models.rec, &cfg.models.dict];
-        required.extend(cfg.models.cls.iter());
+        if use_cls {
+            required.extend(cfg.models.cls.iter());
+        }
         for name in &required {
             let path = cfg.model_path(name);
             anyhow::ensure!(path.is_file(), "模型文件不存在：{}", path.display());
@@ -227,9 +241,15 @@ impl Engine {
                 true,
             ),
         );
-        let cls = match &cfg.models.cls {
-            Some(name) => Some(cls::Classifier::new(runtime.load_model(&cfg.model_path(name))?)),
-            None => None,
+        let cls = if use_cls {
+            match &cfg.models.cls {
+                Some(name) => {
+                    Some(cls::Classifier::new(runtime.load_model(&cfg.model_path(name))?))
+                }
+                None => None,
+            }
+        } else {
+            None
         };
         // ORT 环境进程内只能创建一次，必须常驻；它本身几乎不占内存
         self.runtime = Some(runtime);
@@ -264,7 +284,7 @@ impl Engine {
     ) -> Result<OcrResult> {
         let t0 = Instant::now();
         let loaded_models = self.loaded.is_none();
-        self.load()?;
+        self.load(opts.use_cls)?;
         let t1 = Instant::now();
         let Some(l) = self.loaded.as_mut() else {
             anyhow::bail!("模型加载后仍不可用");
@@ -374,7 +394,7 @@ mod tests {
     #[test]
     fn load_fails_clearly_without_models() {
         let mut e = Engine::new(EngineConfig::new("D:/__no_such_dir__"));
-        let err = e.load().expect_err("模型不存在时加载应失败");
+        let err = e.load(false).expect_err("模型不存在时加载应失败");
         assert!(
             err.to_string().contains("onnxruntime") || err.to_string().contains("模型"),
             "错误信息应说明原因：{err}"
