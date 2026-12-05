@@ -84,6 +84,11 @@ pub struct RecognizeOptions {
     /// （图标噪声常被识别为单个低置信度字符；探针实测真单字符置信度 ≥ 0.95，见 docs/benchmark.md 弱点 1）。
     /// 0.0 = 不过滤。
     pub single_char_min_conf: f32,
+    /// 多字符识别结果的最低置信度：低于该值的多字符框丢弃（图标+文本粘连或
+    /// 噪声合并框常表现为多字符低置信度，如任务栏 "+小 eG" ≈0.42；数据集中
+    /// 无真实多字符文本置信度低于 0.50）。
+    /// 0.0 = 不过滤。
+    pub multi_char_min_conf: f32,
 }
 
 impl Default for RecognizeOptions {
@@ -94,6 +99,7 @@ impl Default for RecognizeOptions {
             rec: RecOptions::default(),
             insert_cjk_spaces: true,
             single_char_min_conf: 0.80,
+            multi_char_min_conf: 0.50,
         }
     }
 }
@@ -302,9 +308,17 @@ impl Engine {
             if line.text.is_empty() {
                 continue;
             }
+            // 单字符低的置信度：图标噪声（真单字符徽标置信度 ≥ 0.96）。
             if opts.single_char_min_conf > 0.0
                 && line.text.chars().count() == 1
                 && line.confidence < opts.single_char_min_conf
+            {
+                continue;
+            }
+            // 多字符低置信度：图标+文本粘连或噪声合并框（数据集中真实多字符文本 ≥ 0.50）。
+            if opts.multi_char_min_conf > 0.0
+                && line.text.chars().count() > 1
+                && line.confidence < opts.multi_char_min_conf
             {
                 continue;
             }

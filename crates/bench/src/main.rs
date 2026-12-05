@@ -73,6 +73,9 @@ struct Args {
     /// 单字符框置信度过滤阈值（0 = 关闭；默认 0.80，用于过滤图标误检）
     #[arg(long, default_value_t = 0.80)]
     single_char_min_conf: f32,
+    /// 多字符框置信度过滤阈值（0 = 关闭；默认 0.50，用于过滤噪声合并框）
+    #[arg(long, default_value_t = 0.50)]
+    multi_char_min_conf: f32,
     /// 关闭中西文边界补空格（默认开启，用于对比）
     #[arg(long)]
     no_cjk_spaces: bool,
@@ -338,6 +341,7 @@ fn main() -> Result<()> {
         use_cls: args.cls,
         insert_cjk_spaces: !args.no_cjk_spaces,
         single_char_min_conf: args.single_char_min_conf,
+        multi_char_min_conf: args.multi_char_min_conf,
         rec: RecOptions {
             max_width: args.rec_max_width.unwrap_or(RecOptions::default().max_width),
             batch_size: args.rec_batch.unwrap_or(RecOptions::default().batch_size),
