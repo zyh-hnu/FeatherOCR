@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 
 use featherocr_engine::{
-    Engine, EngineConfig, ModelFiles, Provider, RecognizeOptions, det::DetParams,
+    Engine, EngineConfig, ModelFiles, Provider, RecognizeOptions, det::DetParams, det::SideLimit,
     det::det_input_size, imgproc::RgbImage,
 };
 
@@ -37,7 +37,7 @@ fn probe_icon_boxes() {
     for name in &names {
         let path = dir.join(name);
         let img = load_rgb(&path);
-        if name.contains("920x160") || name.contains("1920x45") {
+        if name.contains("1600x650") || name.contains("920x160") || name.contains("1920x45") {
             let res = engine.recognize_rgb(&img, &RecognizeOptions::default()).expect("recognize");
             eprintln!("== {name} reading order ==");
             for (i, b) in res.boxes.iter().enumerate() {
