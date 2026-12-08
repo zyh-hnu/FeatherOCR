@@ -26,6 +26,8 @@ use std::time::Instant;
 
 use anyhow::Result;
 
+use crate::imgproc::RgbImage;
+
 pub use det::DetParams;
 pub use rec::RecOptions;
 pub use session::{OptLevel, Provider, Runtime, SessionTuning};
@@ -170,6 +172,25 @@ struct Loaded {
     cls: Option<cls::Classifier>,
 }
 
+/// 跨调用复用的整图缓冲（由调用方持有：app 的 worker 线程长期保存一个，
+/// 每次识别传入；引擎单线程串行访问，无并发问题）。
+#[derive(Debug)]
+pub struct Scratch {
+    /// 完整 RGB 图（识别用）。
+    pub rgb: RgbImage,
+    /// 检测输入图（已按 det 输入尺寸缩小）。
+    pub det_rgb: RgbImage,
+}
+
+impl Default for Scratch {
+    fn default() -> Self {
+        Self {
+            rgb: RgbImage { width: 0, height: 0, data: Vec::new() },
+            det_rgb: RgbImage { width: 0, height: 0, data: Vec::new() },
+        }
+    }
+}
+
 /// OCR 引擎。模型按需加载、可随时卸载。
 pub struct Engine {
     config: EngineConfig,
@@ -267,6 +288,7 @@ impl Engine {
     ///
     /// 检测输入直接从 BGRA 缓冲双线性缩小（省一次全图 RGB 中间分配与一遍整图遍历）；
     /// 识别（内容）路径仍使用完整 RGB 图以获得最佳小字精度。
+    /// 等价于 `recognize_bgra_with(..., &mut Scratch::default())`（每次新建缓冲）。
     pub fn recognize_bgra(
         &mut self,
         width: u32,
@@ -275,10 +297,33 @@ impl Engine {
         bgra: &[u8],
         opts: &RecognizeOptions,
     ) -> Result<OcrResult> {
-        let rgb = imgproc::bgra_to_rgb(width, height, stride, bgra);
+        let mut scratch = Scratch::default();
+        self.recognize_bgra_with(width, height, stride, bgra, opts, &mut scratch)
+    }
+
+    /// 同 [`recognize_bgra`]，但复用调用方持有的 `scratch` 缓冲
+    /// （容量按历史最大值增长，避免每次识别反复 malloc 整图 RGB / 检测图）。
+    pub fn recognize_bgra_with(
+        &mut self,
+        width: u32,
+        height: u32,
+        stride: u32,
+        bgra: &[u8],
+        opts: &RecognizeOptions,
+        scratch: &mut Scratch,
+    ) -> Result<OcrResult> {
+        imgproc::bgra_to_rgb_into(width, height, stride, bgra, &mut scratch.rgb);
         let (rw, rh) = det::det_input_size(width, height, opts.det.limit);
-        let det_rgb = imgproc::bgra_to_rgb_downscaled(width, height, stride, bgra, rw, rh);
-        self.recognize_inner(&rgb, Some(&det_rgb), width, height, opts)
+        imgproc::bgra_to_rgb_downscaled_into(
+            width,
+            height,
+            stride,
+            bgra,
+            rw,
+            rh,
+            &mut scratch.det_rgb,
+        );
+        self.recognize_inner(&scratch.rgb, Some(&scratch.det_rgb), width, height, opts)
     }
 
     /// 识别一张 RGB 图像。首次调用会加载模型。

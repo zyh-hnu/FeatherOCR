@@ -54,23 +54,38 @@ fn sample_bilinear(src: &RgbImage, x: f32, y: f32, out: &mut [u8; 3]) {
 
 /// 把 Windows 屏幕捕获得到的 BGRA（32 位）缓冲转为 RGB。`stride` 为每行字节数（可大于 width*4）。
 pub fn bgra_to_rgb(width: u32, height: u32, stride: u32, bgra: &[u8]) -> RgbImage {
+    let mut out = RgbImage { width: 0, height: 0, data: Vec::new() };
+    bgra_to_rgb_into(width, height, stride, bgra, &mut out);
+    out
+}
+
+/// 同 [`bgra_to_rgb`]，但写入调用方提供的缓冲（容量不足时扩容，之后跨调用复用）。
+pub fn bgra_to_rgb_into(
+    width: u32,
+    height: u32,
+    stride: u32,
+    bgra: &[u8],
+    out: &mut RgbImage,
+) {
     assert!(stride >= width * 4, "stride {stride} 必须 ≥ width*4 = {}", width * 4);
     let w = width as usize;
     let h = height as usize;
     let need = if h > 0 { (h - 1) * stride as usize + w * 4 } else { 0 };
     assert!(bgra.len() >= need, "bgra 长度 {} 不足，至少需要 {need}", bgra.len());
-    let mut data = vec![0u8; w * h * 3];
+    out.width = width;
+    out.height = height;
+    out.data.clear();
+    out.data.resize(w * h * 3, 0u8);
     for y in 0..h {
         let row = y * stride as usize;
         let dst = y * w * 3;
         for x in 0..w {
             let s = row + x * 4;
-            data[dst + x * 3] = bgra[s + 2];
-            data[dst + x * 3 + 1] = bgra[s + 1];
-            data[dst + x * 3 + 2] = bgra[s];
+            out.data[dst + x * 3] = bgra[s + 2];
+            out.data[dst + x * 3 + 1] = bgra[s + 1];
+            out.data[dst + x * 3 + 2] = bgra[s];
         }
     }
-    RgbImage { width, height, data }
 }
 
 /// 从 BGRA 缓冲**直接双线性缩小并转 RGB**（单遍，不先分配全图 RGB）。
@@ -86,13 +101,31 @@ pub fn bgra_to_rgb_downscaled(
     dst_width: u32,
     dst_height: u32,
 ) -> RgbImage {
+    let mut out = RgbImage { width: 0, height: 0, data: Vec::new() };
+    bgra_to_rgb_downscaled_into(width, height, stride, bgra, dst_width, dst_height, &mut out);
+    out
+}
+
+/// 同 [`bgra_to_rgb_downscaled`]，但写入调用方提供的缓冲（容量不足时扩容，之后跨调用复用）。
+pub fn bgra_to_rgb_downscaled_into(
+    width: u32,
+    height: u32,
+    stride: u32,
+    bgra: &[u8],
+    dst_width: u32,
+    dst_height: u32,
+    out: &mut RgbImage,
+) {
     assert!(stride >= width * 4, "stride {stride} 必须 ≥ width*4 = {}", width * 4);
     let (sw, sh) = (width as usize, height as usize);
     let (dw, dh) = (dst_width as usize, dst_height as usize);
     assert!(dw >= 1 && dh >= 1, "目标尺寸必须 ≥ 1，实际 {dst_width}x{dst_height}");
     let need = if sh > 0 { (sh - 1) * stride as usize + sw * 4 } else { 0 };
     assert!(bgra.len() >= need, "bgra 长度 {} 不足，至少需要 {need}", bgra.len());
-    let mut data = vec![0u8; dw * dh * 3];
+    out.width = dst_width;
+    out.height = dst_height;
+    out.data.clear();
+    out.data.resize(dw * dh * 3, 0u8);
 
     let axis = |d: usize, s: usize, dst_len: usize| -> (usize, usize, f32) {
         let sc = (d as f32 + 0.5) * s as f32 / dst_len as f32 - 0.5;
@@ -118,11 +151,10 @@ pub fn bgra_to_rgb_downscaled(
                     bgra[ra + ca + src_c] as f32 * (1.0 - fx) + bgra[ra + cb + src_c] as f32 * fx;
                 let bot =
                     bgra[rb + ca + src_c] as f32 * (1.0 - fx) + bgra[rb + cb + src_c] as f32 * fx;
-                data[o + c] = (top * (1.0 - fy) + bot * fy + 0.5).clamp(0.0, 255.0) as u8;
+                out.data[o + c] = (top * (1.0 - fy) + bot * fy + 0.5).clamp(0.0, 255.0) as u8;
             }
         }
     }
-    RgbImage { width: dst_width, height: dst_height, data }
 }
 
 /// 双线性缩放，等价于 OpenCV `INTER_LINEAR`（半像素中心，边缘复制）。
@@ -130,13 +162,26 @@ pub fn bgra_to_rgb_downscaled(
 /// 注意：缩小超过 2 倍时仍是普通双线性（有轻微走样），对本项目可接受；如需更高质量可换成面积滤波。
 /// 空输入返回空图像；目标尺寸必须 ≥ 1。
 pub fn resize_bilinear(src: &RgbImage, dst_width: u32, dst_height: u32) -> RgbImage {
+    let mut out = RgbImage { width: 0, height: 0, data: Vec::new() };
+    resize_bilinear_into(src, dst_width, dst_height, &mut out);
+    out
+}
+
+/// 同 [`resize_bilinear`]，但写入调用方提供的缓冲（容量不足时扩容，之后跨调用复用）。
+pub fn resize_bilinear_into(src: &RgbImage, dst_width: u32, dst_height: u32, out: &mut RgbImage) {
     assert!(dst_width >= 1 && dst_height >= 1, "目标尺寸必须 ≥ 1，实际 {dst_width}x{dst_height}");
     let (sw, sh) = (src.width as usize, src.height as usize);
     if sw == 0 || sh == 0 {
-        return RgbImage { width: 0, height: 0, data: Vec::new() };
+        out.width = 0;
+        out.height = 0;
+        out.data.clear();
+        return;
     }
     let (dw, dh) = (dst_width as usize, dst_height as usize);
-    let mut out = RgbImage { width: dst_width, height: dst_height, data: vec![0u8; dw * dh * 3] };
+    out.width = dst_width;
+    out.height = dst_height;
+    out.data.clear();
+    out.data.resize(dw * dh * 3, 0u8);
 
     let axis = |d: usize, s: usize, dst_len: usize| -> (usize, usize, f32) {
         let sc = (d as f32 + 0.5) * s as f32 / dst_len as f32 - 0.5;
@@ -164,7 +209,6 @@ pub fn resize_bilinear(src: &RgbImage, dst_width: u32, dst_height: u32) -> RgbIm
             }
         }
     }
-    out
 }
 
 /// 把 `rect` 区域的像素重采样到 `out_width × out_height`。
@@ -177,15 +221,31 @@ pub fn crop_rotated(
     out_width: u32,
     out_height: u32,
 ) -> RgbImage {
+    let mut out = RgbImage { width: 0, height: 0, data: Vec::new() };
+    crop_rotated_into(src, rect, out_width, out_height, &mut out);
+    out
+}
+
+/// 同 [`crop_rotated`]，但写入调用方提供的缓冲（容量不足时扩容，之后跨调用复用）。
+pub fn crop_rotated_into(
+    src: &RgbImage,
+    rect: RotatedRect,
+    out_width: u32,
+    out_height: u32,
+    out: &mut RgbImage,
+) {
     assert!(out_width >= 1 && out_height >= 1, "输出尺寸必须 ≥ 1");
     let (ow, oh) = (out_width as usize, out_height as usize);
-    let mut out = RgbImage { width: out_width, height: out_height, data: vec![0u8; ow * oh * 3] };
+    out.width = out_width;
+    out.height = out_height;
+    out.data.clear();
+    out.data.resize(ow * oh * 3, 0u8);
     if src.is_empty()
         || !rect.center.x.is_finite()
         || !rect.center.y.is_finite()
         || !rect.angle.is_finite()
     {
-        return out;
+        return;
     }
     let (c, s) = (rect.angle.cos(), rect.angle.sin());
     let (sx, sy) = (rect.width / ow as f32, rect.height / oh as f32);
@@ -201,17 +261,18 @@ pub fn crop_rotated(
             out.data[o..o + 3].copy_from_slice(&px);
         }
     }
-    out
 }
 
 /// 旋转 180°（上下 + 左右翻转）。
 pub fn rotate180(src: &RgbImage) -> RgbImage {
-    let n = src.data.len();
-    let mut data = vec![0u8; n];
-    for i in 0..n / 3 {
-        data[i * 3..i * 3 + 3].copy_from_slice(&src.data[n - (i + 1) * 3..n - i * 3]);
-    }
-    RgbImage { width: src.width, height: src.height, data }
+    let mut out = src.clone();
+    rotate180_in_place(&mut out);
+    out
+}
+
+/// 原地旋转 180°：紧致 RGB 行优先布局整体反转即等价于 180° 旋转，零额外分配。
+pub fn rotate180_in_place(img: &mut RgbImage) {
+    img.data.reverse();
 }
 
 #[inline]
@@ -221,9 +282,23 @@ fn normalize(v: u8, scale: f32, mean: f32, std: f32) -> f32 {
 
 /// 转为平面 CHW 的 f32 张量：`out[c][y][x] = ((v * scale) - mean[c]) / std[c]`。长度 `3*W*H`。
 pub fn to_chw_normalized(src: &RgbImage, scale: f32, mean: [f32; 3], std: [f32; 3]) -> Vec<f32> {
+    let mut out = Vec::new();
+    to_chw_normalized_into(src, scale, mean, std, &mut out);
+    out
+}
+
+/// 同 [`to_chw_normalized`]，但写入调用方提供的缓冲（容量不足时扩容，之后跨调用复用）。
+pub fn to_chw_normalized_into(
+    src: &RgbImage,
+    scale: f32,
+    mean: [f32; 3],
+    std: [f32; 3],
+    out: &mut Vec<f32>,
+) {
     let (w, h) = (src.width as usize, src.height as usize);
     let plane = w * h;
-    let mut out = vec![0f32; plane * 3];
+    out.clear();
+    out.resize(plane * 3, 0.0);
     for y in 0..h {
         for x in 0..w {
             let i = (y * w + x) * 3;
@@ -233,7 +308,6 @@ pub fn to_chw_normalized(src: &RgbImage, scale: f32, mean: [f32; 3], std: [f32; 
             out[plane * 2 + o] = normalize(src.data[i + 2], scale, mean[2], std[2]);
         }
     }
-    out
 }
 
 /// 同 [`to_chw_normalized`]，但每行宽度扩展到 `out_width`（≥ 源宽度），多出的列为 0.0
@@ -245,10 +319,31 @@ pub fn to_chw_padded(
     mean: [f32; 3],
     std: [f32; 3],
 ) -> Vec<f32> {
+    let len = (out_width as usize) * (src.height as usize) * 3;
+    let mut out = vec![0f32; len];
+    to_chw_padded_into_slice(src, out_width, scale, mean, std, &mut out);
+    out
+}
+
+/// 同 [`to_chw_padded`]，但写入调用方提供的切片（长度必须 ≥ `out_width*H*3`，
+/// 组批时直接写入批张量对应区域，省掉每行临时 Vec）。
+pub fn to_chw_padded_into_slice(
+    src: &RgbImage,
+    out_width: u32,
+    scale: f32,
+    mean: [f32; 3],
+    std: [f32; 3],
+    out: &mut [f32],
+) {
     assert!(out_width >= src.width, "out_width {out_width} 必须 ≥ 源宽度 {}", src.width);
     let (h, w) = (src.height as usize, src.width as usize);
     let ow = out_width as usize;
-    let mut out = vec![0f32; ow * h * 3];
+    assert!(
+        out.len() >= ow * h * 3,
+        "out 长度 {} 不足，至少需要 {}",
+        out.len(),
+        ow * h * 3
+    );
     for y in 0..h {
         for x in 0..w {
             let i = (y * w + x) * 3;
@@ -258,7 +353,6 @@ pub fn to_chw_padded(
             out[2 * ow * h + o] = normalize(src.data[i + 2], scale, mean[2], std[2]);
         }
     }
-    out
 }
 
 #[cfg(test)]

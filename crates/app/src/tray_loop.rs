@@ -39,6 +39,7 @@ pub fn run(ctrl: &Shared) -> TrayOutcome {
         ctrl.drain_worker();
         ctrl.drain_ctrl();
         ctrl.poll_menus();
+        ctrl.refresh_tooltip();
         if ctrl.take_quit() {
             return TrayOutcome::Quit;
         }

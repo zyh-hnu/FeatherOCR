@@ -12,10 +12,21 @@ pub struct Config {
     pub hotkey: String,
     /// 识别完成后自动复制到剪贴板。
     pub auto_copy: bool,
+    /// 小选区（面积小或文字少）识别后静默复制、不弹结果窗（仅当 auto_copy 开启时生效）。
+    pub silent_small: bool,
     /// 推理提供者："cpu" 或 "directml"。
     pub provider: String,
     /// 空闲多少秒后卸载模型（0 = 从不卸载）。
     pub idle_unload_secs: u64,
+    /// 启动时后台预热模型（加载后立即卸载，模型页留在系统文件缓存，
+    /// 首次真实截图的重载成本从约 370 ms 降到约 100 ms）。
+    pub warmup: bool,
+    /// 已解析的模型目录绝对路径（首次启动自动解析并缓存，避免每次向上扫目录）。
+    pub models_dir: Option<String>,
+    /// 已解析的 CPU 版 onnxruntime.dll 绝对路径。
+    pub ort_dll_cpu: Option<String>,
+    /// 已解析的 DirectML 版 onnxruntime.dll 绝对路径。
+    pub ort_dll_dml: Option<String>,
     /// 中西文边界补空格（默认开，见 docs/decisions/0009-cjk-space-post.md）。
     pub insert_cjk_spaces: bool,
     /// 结果弹窗是否显示各阶段耗时。
@@ -40,8 +51,13 @@ impl Default for Config {
         Self {
             hotkey: "Ctrl+Alt+S".into(),
             auto_copy: true,
+            silent_small: true,
             provider: "cpu".into(),
             idle_unload_secs: 60,
+            warmup: true,
+            models_dir: None,
+            ort_dll_cpu: None,
+            ort_dll_dml: None,
             insert_cjk_spaces: true,
             show_timing: false,
             capture_layered: false,
@@ -90,8 +106,11 @@ mod tests {
         let c = Config::default();
         assert_eq!(c.hotkey, "Ctrl+Alt+S");
         assert!(c.auto_copy);
+        assert!(c.silent_small, "小选区静默复制默认开启");
         assert_eq!(c.provider, "cpu");
         assert_eq!(c.idle_unload_secs, 60);
+        assert!(c.warmup, "启动预热默认开启");
+        assert!(c.models_dir.is_none(), "路径缓存默认空（首次启动解析）");
         assert!(c.insert_cjk_spaces, "默认应开启中西文空格后处理");
         assert!(!c.capture_layered, "OCR 默认不截分层窗口（可能拍到光标）");
         assert!(c.usage_log, "使用埋点默认开启（只记指标，不记内容）");

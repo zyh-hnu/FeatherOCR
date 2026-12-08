@@ -4,15 +4,19 @@
 //! eframe 的 App 每个窗口会话重建一次、只做展示——窗口关闭后 eframe 与 GL 上下文
 //! 整体销毁，常驻内存回到托盘基线。
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use eframe::egui;
+
 use arboard::Clipboard;
 use featherocr_capture::Frame;
-use tray_icon::menu::MenuEvent;
+use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, Submenu};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::config::Config;
 use crate::telemetry;
@@ -58,6 +62,24 @@ pub const MENU_CAPTURE: &str = "capture";
 pub const MENU_SETTINGS: &str = "settings";
 pub const MENU_QUIT: &str = "quit";
 
+/// 「最近截图」条目：托盘子菜单展示，单击重新复制。
+#[derive(Clone)]
+pub struct RecentItem {
+    pub seq: u64,
+    pub text: String,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// 「最近截图」子菜单条数上限。
+pub const RECENT_MAX: usize = 8;
+/// 静默复制判定：选区面积阈值（物理像素）。
+const SMALL_AREA_PX: u64 = 200_000;
+/// 静默复制判定：文字量阈值（字符数）。
+const SMALL_CHARS: usize = 40;
+/// 托盘气泡提示时长。
+const FLASH_DURATION: Duration = Duration::from_millis(4000);
+
 pub struct Controller {
     pub config: Mutex<Config>,
     pub hotkey_text: Mutex<Option<String>>,
@@ -69,15 +91,26 @@ pub struct Controller {
     pub error_hint: Mutex<Option<String>>,
     pub view: Mutex<View>,
 
+    /// 命令行静默模式（--ocr --silent）：识别后不弹窗、复制后退出进程。
+    pub silent: bool,
+
     selecting: AtomicBool,
     hotkey_at: Mutex<Option<Instant>>,
     quit: AtomicBool,
     window_request: AtomicBool,
-    tx_work: Sender<WorkItem>,
-    tx_ctrl: Sender<SelectionDone>,
-    rx_ctrl: Mutex<Receiver<SelectionDone>>,
-    rx_hotkey: Mutex<Receiver<()>>,
-    rx_work: Mutex<Receiver<WorkerEvent>>,
+    /// 命令行静默模式的进程退出码（0 成功 / 1 错误 / 2 取消选区）。
+    exit_code: AtomicI32,
+    /// 托盘图标（「最近截图」子菜单变化时整体重建）。
+    tray: Mutex<Option<TrayIcon>>,
+    /// 托盘图标程序化绘制数据（重建托盘时复用）。
+    icon_data: egui::IconData,
+    /// 最近 N 次成功识别（托盘子菜单展示，单击重新复制）。
+    recent: Mutex<VecDeque<RecentItem>>,
+    recent_seq: AtomicU64,
+    /// 托盘气泡提示（静默复制 / 最近截图点击的反馈），带过期时间。
+    flash_tooltip: Mutex<Option<(String, Instant)>>,
+    /// 当前托盘 tooltip 文本（用于过期后恢复基础提示）。
+    tooltip_now: Mutex<String>,
     /// 更新流程状态。
     update_state: Mutex<UpdateState>,
     /// 检查/应用更新进行中（防重入）。
@@ -85,22 +118,39 @@ pub struct Controller {
 }
 
 impl Controller {
-    /// 创建控制器：启动 OCR 工作线程、全局快捷键线程；不创建任何 GUI 资源。
-    pub fn new(config: Config) -> anyhow::Result<Self> {
-        // OCR 工作线程（识别全部在后台执行）
+    /// 创建控制器：启动 OCR 工作线程、全局快捷键线程（静默模式跳过快捷键）；
+    /// 不创建任何 GUI 资源。`silent` 为命令行静默模式（--ocr --silent，
+    /// 识别后复制并直接退出，不弹窗口）。
+    pub fn new(config: Config, silent: bool, icon_data: egui::IconData) -> anyhow::Result<Self> {
+        // OCR 工作线程（识别全部在后台执行）。
+        // 预热：常驻/非静默模式默认开启（配置可关），静默 CLI 是短命进程不预热。
+        let warmup = config.warmup && !silent;
         let (tx_worker_ev, rx_work) = std::sync::mpsc::channel::<WorkerEvent>();
-        let tx_work = crate::worker::spawn(&config, tx_worker_ev)?;
+        let tx_work = crate::worker::spawn(&config, warmup, tx_worker_ev)?;
 
-        // 全局快捷键线程（WM_HOTKEY 只投递给注册线程，见 hotkey.rs）
+        // 全局快捷键线程（WM_HOTKEY 只投递给注册线程，见 hotkey.rs）。
+        // 静默 CLI 是短命进程，无需注册快捷键，也避免与常驻实例冲突。
         let (tx_hotkey, rx_hotkey) = std::sync::mpsc::channel::<()>();
-        let hotkey_text = crate::hotkey::spawn(&config.hotkey, tx_hotkey)?;
+        let hotkey_text = if silent {
+            None
+        } else {
+            crate::hotkey::spawn(&config.hotkey, tx_hotkey)?
+        };
 
         let (tx_ctrl, rx_ctrl) = std::sync::mpsc::channel::<SelectionDone>();
-        let initial_view = if config.onboarded { View::Result } else { View::Onboarding };
+        let initial_view = if silent || config.onboarded {
+            View::Result
+        } else {
+            View::Onboarding
+        };
         let registered = hotkey_text.clone();
-        let status = match &registered {
-            Some(text) => format!("就绪 · 按 {text} 截图"),
-            None => "就绪 · 快捷键注册失败（候选均被占用），请用托盘菜单截图".into(),
+        let status = if silent {
+            "就绪 · 命令行静默模式".into()
+        } else {
+            match &registered {
+                Some(text) => format!("就绪 · 按 {text} 截图"),
+                None => "就绪 · 快捷键注册失败（候选均被占用），请用托盘菜单截图".into(),
+            }
         };
 
         let ctrl = Self {
@@ -111,15 +161,18 @@ impl Controller {
             timing_text: Mutex::new(String::new()),
             error_hint: Mutex::new(None),
             view: Mutex::new(initial_view),
+            silent,
             selecting: AtomicBool::new(false),
             hotkey_at: Mutex::new(None),
             quit: AtomicBool::new(false),
             window_request: AtomicBool::new(false),
-            tx_work,
-            tx_ctrl,
-            rx_ctrl: Mutex::new(rx_ctrl),
-            rx_hotkey: Mutex::new(rx_hotkey),
-            rx_work: Mutex::new(rx_work),
+            exit_code: AtomicI32::new(0),
+            tray: Mutex::new(None),
+            icon_data,
+            recent: Mutex::new(VecDeque::new()),
+            recent_seq: AtomicU64::new(0),
+            flash_tooltip: Mutex::new(None),
+            tooltip_now: Mutex::new(String::new()),
             update_state: Mutex::new(UpdateState::Idle),
             update_busy: AtomicBool::new(false),
         };
@@ -191,6 +244,11 @@ impl Controller {
             // 复位状态，否则 selecting 卡死、之后永远无法再截图
             self.selecting.store(false, Ordering::SeqCst);
             *self.status.lock().unwrap() = format!("启动选区失败：{err}");
+            if self.silent {
+                eprintln!("FeatherOCR：启动选区失败：{err}");
+                self.set_exit_code(1);
+                self.set_quit();
+            }
         }
     }
 
@@ -214,6 +272,12 @@ impl Controller {
                 self.request_window();
             }
             None => {
+                // 静默 CLI：用户取消选区 = 退出（退出码 2），不弹窗
+                if self.silent {
+                    eprintln!("FeatherOCR：已取消选区");
+                    self.set_exit_code(2);
+                    self.set_quit();
+                }
                 // 取消（无错误）也记一条：取消率/交互成本是真实使用数据的一部分
                 if error.is_none() && self.config.lock().unwrap().usage_log {
                     telemetry::log(&serde_json::json!({
@@ -253,26 +317,65 @@ impl Controller {
                             "截图→出字 {end_to_end_ms:.0} ms（加载 {:.0} · 检测 {:.0} · 识别 {:.0}）",
                             timing.load_ms, timing.det_ms, timing.rec_ms
                         );
-                        let chars = result.text.chars().count();
                         let lines = result.text.lines().filter(|l| !l.trim().is_empty()).count();
                         let boxes = result.boxes.len();
                         let text = result.text;
-                        let auto_copy = self.config.lock().unwrap().auto_copy;
-                        if auto_copy && !text.trim().is_empty() {
+                        let chars = text.chars().count();
+                        // 静默展示判定：
+                        // - 命令行静默（--silent）：总静默，且强制复制；
+                        // - 小选区静默（自适应展示）：仅当开启且自动复制开启、且选区小/文字少。
+                        let small = is_small(meta.w, meta.h, chars);
+                        let (auto_copy, silent_small) = {
+                            let cfg = self.config.lock().unwrap();
+                            (cfg.auto_copy, cfg.silent_small)
+                        };
+                        let do_copy = self.silent || auto_copy;
+                        let silence = self.silent || (silent_small && auto_copy && small);
+                        let display = if silence { "silent" } else { "window" };
+                        let trimmed = text.trim();
+                        if do_copy && !trimmed.is_empty() {
                             let copy_status =
                                 match Clipboard::new().and_then(|mut c| c.set_text(text.clone())) {
-                                    Ok(()) => "识别完成，已复制",
+                                    Ok(()) => {
+                                        if self.silent {
+                                            format!("已复制 {chars} 字")
+                                        } else {
+                                            "识别完成，已复制".into()
+                                        }
+                                    }
                                     Err(err) => {
                                         tracing::warn!("复制失败：{err}");
-                                        "识别完成，复制失败（见日志）"
+                                        if self.silent {
+                                            self.set_exit_code(1);
+                                            format!("复制失败：{err}")
+                                        } else {
+                                            "识别完成，复制失败（见日志）".into()
+                                        }
                                     }
                                 };
-                            *self.status.lock().unwrap() = copy_status.into();
+                            *self.status.lock().unwrap() = copy_status;
                         } else {
-                            *self.status.lock().unwrap() = "识别完成".into();
+                            *self.status.lock().unwrap() =
+                                if trimmed.is_empty() { "未识别到文字".into() } else { "识别完成".into() };
                         }
-                        *self.result.lock().unwrap() = text;
+                        *self.result.lock().unwrap() = text.clone();
                         *self.error_hint.lock().unwrap() = None;
+                        // 最近截图：供托盘子菜单回看/重新复制
+                        if !trimmed.is_empty() {
+                            self.push_recent(text.clone(), meta.w, meta.h);
+                        }
+                        if silence {
+                            if trimmed.is_empty() {
+                                self.flash("未识别到文字");
+                            } else {
+                                self.flash(&format!("✓ 已复制 {chars} 字"));
+                            }
+                            if self.silent {
+                                self.set_quit();
+                            }
+                        } else {
+                            self.request_window();
+                        }
                         serde_json::json!({
                             "v": 1,
                             "ts": telemetry::utc_iso_now(),
@@ -298,6 +401,7 @@ impl Controller {
                             "total_ms": r1(timing.total_ms),
                             "provider": provider,
                             "cjk_spaces": cjk_spaces,
+                            "display": display,
                         })
                     }
                     Err(err) => {
@@ -305,6 +409,13 @@ impl Controller {
                         *self.status.lock().unwrap() = format!("识别失败：{err}");
                         self.result.lock().unwrap().clear();
                         *self.error_hint.lock().unwrap() = crate::error_hint(&err);
+                        if self.silent {
+                            eprintln!("FeatherOCR：识别失败：{msg}");
+                            self.set_exit_code(1);
+                            self.set_quit();
+                        } else {
+                            self.request_window();
+                        }
                         serde_json::json!({
                             "v": 1,
                             "ts": telemetry::utc_iso_now(),
@@ -320,13 +431,13 @@ impl Controller {
                                 .chars().take(200).collect::<String>(),
                             "provider": provider,
                             "cjk_spaces": cjk_spaces,
+                            "display": "window",
                         })
                     }
                 };
                 if usage_log {
                     telemetry::log(&tele);
                 }
-                self.request_window();
             }
             WorkerEvent::Unloaded => {
                 if std::env::var_os("FEATHEROCR_BENCH_ONCE").is_some() {
@@ -375,6 +486,29 @@ impl Controller {
                     self.request_window();
                 }
                 MENU_QUIT => self.set_quit(),
+                // 最近截图条目：单击重新复制到剪贴板
+                id if id.starts_with("recent-") => {
+                    let text = id
+                        .strip_prefix("recent-")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .and_then(|seq| {
+                            self.recent
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .find(|r| r.seq == seq)
+                                .map(|r| r.text.clone())
+                        });
+                    if let Some(text) = text {
+                        match Clipboard::new().and_then(|mut c| c.set_text(text)) {
+                            Ok(()) => self.flash("✓ 已复制"),
+                            Err(err) => {
+                                tracing::warn!("复制失败：{err}");
+                                self.flash("复制失败");
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -401,6 +535,134 @@ impl Controller {
 
     pub fn take_quit(&self) -> bool {
         self.quit.swap(false, Ordering::SeqCst)
+    }
+
+    // ---------- 命令行静默模式 ----------
+
+    pub fn set_exit_code(&self, code: i32) {
+        self.exit_code.store(code, Ordering::SeqCst);
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        self.exit_code.load(Ordering::SeqCst)
+    }
+
+    // ---------- 托盘（最近截图 / 气泡提示） ----------
+
+    /// 基础 tooltip：实际生效的快捷键。
+    pub fn base_tooltip(&self) -> String {
+        self.hotkey_text
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|t| format!("FeatherOCR · {t} 截图"))
+            .unwrap_or_else(|| "FeatherOCR · 托盘菜单截图".into())
+    }
+
+    /// （重建）创建托盘图标与菜单，替换旧托盘。最近截图子菜单含当前条目。
+    pub fn build_tray(&self) -> anyhow::Result<()> {
+        let data = self.icon_data.clone();
+        let icon = Icon::from_rgba(data.rgba, data.width, data.height)
+            .context("创建托盘图标失败")?;
+        let menu = self.build_menu()?;
+        let tray = TrayIconBuilder::new()
+            .with_icon(icon)
+            .with_menu(Box::new(menu))
+            .with_tooltip(self.base_tooltip())
+            .build()
+            .context("创建系统托盘失败")?;
+        *self.tray.lock().unwrap() = Some(tray);
+        *self.tooltip_now.lock().unwrap() = self.base_tooltip();
+        Ok(())
+    }
+
+    fn build_menu(&self) -> anyhow::Result<Menu> {
+        let menu = Menu::new();
+        let capture = MenuItem::with_id(MenuId::from(MENU_CAPTURE), "截图", true, None);
+        let settings = MenuItem::with_id(MenuId::from(MENU_SETTINGS), "设置…", true, None);
+        let quit = MenuItem::with_id(MenuId::from(MENU_QUIT), "退出", true, None);
+        menu.append(&capture).context("创建托盘菜单失败")?;
+        menu.append(&settings).context("创建托盘菜单失败")?;
+
+        // 最近截图子菜单
+        let recent = self.recent.lock().unwrap();
+        let sub = Submenu::new("最近截图", true);
+        if recent.is_empty() {
+            let empty = MenuItem::with_id(MenuId::from("recent-empty"), "（暂无截图）", false, None);
+            sub.append(&empty).context("创建托盘菜单失败")?;
+        } else {
+            for item in recent.iter() {
+                let mut preview: String = item.text.chars().take(16).collect();
+                if item.text.chars().count() > 16 {
+                    preview.push('…');
+                }
+                let label = format!("{preview}（{}×{}）", item.w, item.h);
+                let mi = MenuItem::with_id(
+                    MenuId::from(format!("recent-{}", item.seq)),
+                    label,
+                    true,
+                    None,
+                );
+                sub.append(&mi).context("创建托盘菜单失败")?;
+            }
+        }
+        menu.append(&sub).context("创建托盘菜单失败")?;
+        menu.append(&quit).context("创建托盘菜单失败")?;
+        Ok(menu)
+    }
+
+    /// 记录最近截图（同一文本视为同一次，仅刷新排序；保留 RECENT_MAX 条）。
+    pub fn push_recent(&self, text: String, w: u32, h: u32) {
+        let mut text = text;
+        if text.chars().count() > 2000 {
+            text = text.chars().take(2000).collect();
+        }
+        let seq = self.recent_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut recent = self.recent.lock().unwrap();
+        if let Some(front) = recent.front_mut() {
+            if front.text == text {
+                front.seq = seq;
+                return;
+            }
+        }
+        recent.push_front(RecentItem { seq, text, w, h });
+        while recent.len() > RECENT_MAX {
+            recent.pop_back();
+        }
+    }
+
+    /// 托盘气泡提示：立即显示，FLASH_DURATION 后恢复基础 tooltip。
+    pub fn flash(&self, msg: &str) {
+        let msg = msg.to_string();
+        *self.flash_tooltip.lock().unwrap() =
+            Some((msg.clone(), Instant::now() + FLASH_DURATION));
+        self.apply_tooltip(&msg);
+    }
+
+    /// 过期则恢复基础 tooltip（消息泵每轮调用，廉价）。
+    pub fn refresh_tooltip(&self) {
+        let expired = {
+            let flash = self.flash_tooltip.lock().unwrap();
+            match flash.as_ref() {
+                Some((_, until)) => Instant::now() >= *until,
+                None => true,
+            }
+        };
+        if expired {
+            let mut flash = self.flash_tooltip.lock().unwrap();
+            if flash.is_some() {
+                *flash = None;
+                let base = self.base_tooltip();
+                self.apply_tooltip(&base);
+            }
+        }
+    }
+
+    fn apply_tooltip(&self, tip: &str) {
+        if let Some(tray) = self.tray.lock().unwrap().as_ref() {
+            let _ = tray.set_tooltip(Some(tip.to_string()));
+        }
+        *self.tooltip_now.lock().unwrap() = tip.to_string();
     }
 
     // ---------- 配置 ----------
@@ -524,6 +786,36 @@ impl Controller {
 /// 保留 1 位小数（埋点里的毫秒数字段）。
 fn r1(v: f32) -> f32 {
     (v * 10.0).round() / 10.0
+}
+
+/// 静默复制判定：选区面积小（≤ SMALL_AREA_PX 物理像素）或文字少（≤ SMALL_CHARS 字）。
+fn is_small(w: u32, h: u32, chars: usize) -> bool {
+    (w as u64 * h as u64) <= SMALL_AREA_PX || chars <= SMALL_CHARS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_area_is_silent() {
+        // 约 550×360：小于 20 万像素 → 静默
+        assert!(is_small(550, 360, 100));
+        // 整屏：不静默
+        assert!(!is_small(1920, 1080, 500));
+        // 大字少：文字量阈值兜底
+        assert!(is_small(1200, 800, 10));
+        // 又大字又多：弹窗
+        assert!(!is_small(1600, 900, 300));
+    }
+
+    #[test]
+    fn small_threshold_boundary() {
+        // 恰好等于阈值 → 静默
+        assert!(is_small(500, 400, 80));
+        // 超阈值且文字多 → 弹窗
+        assert!(!is_small(501, 401, 80));
+    }
 }
 
 /// Arc 便捷别名（App 与消息泵共享同一控制器）。

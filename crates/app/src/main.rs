@@ -41,33 +41,59 @@ static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 fn main() {
     let _ = *START;
-    if let Err(err) = run() {
-        eprintln!("FeatherOCR 启动失败：{err:#}");
-    }
+    let code = match run() {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("FeatherOCR 启动失败：{err:#}");
+            1
+        }
+    };
+    std::process::exit(code);
 }
 
-fn run() -> Result<()> {
+/// 命令行参数。`--silent` 单独使用时等价于 `--ocr --silent`
+/// （静默模式必须有一次截图取字才有意义）。
+fn parse_cli() -> (bool, bool) {
+    let args: Vec<String> = std::env::args().collect();
+    let silent = args.iter().any(|a| a == "--silent");
+    let ocr = silent || args.iter().any(|a| a == "--ocr");
+    (ocr, silent)
+}
+
+fn run() -> Result<i32> {
     // 先初始化日志（失败静默降级），保证后续任何分支都有日志可用。
     logging::init();
     featherocr_capture::ensure_dpi_aware().context("设置 DPI 感知失败")?;
 
     if std::env::args().any(|arg| arg == "--bench") {
-        return bench();
+        bench()?;
+        return Ok(0);
     }
 
-    let config = Config::load().unwrap_or_else(|err| {
+    let (ocr, silent) = parse_cli();
+    let mut config = Config::load().unwrap_or_else(|err| {
         tracing::warn!("读取配置失败，使用默认值：{err}");
         Config::default()
     });
-    let _instance = match single_instance::acquire() {
-        Ok(g) => g,
-        Err(err) => {
-            // 双开时图形提示（而不是只在控制台打印）
-            show_already_running();
-            return Err(err);
+    // 模型/DLL 路径缓存：首次启动或缓存失效时解析一次并写盘，
+    // 避免每次启动向上扫多级目录。
+    if crate::worker::resolve_paths(&mut config) {
+        if let Err(err) = config.save() {
+            tracing::warn!("保存路径缓存失败：{err}");
         }
-    };
-    let ctrl: Shared = Arc::new(Controller::new(config)?);
+    }
+    // 静默 CLI 是短命进程：不占用单实例（无托盘/快捷键冲突，可与常驻实例并存）
+    if !silent {
+        let _instance = match single_instance::acquire() {
+            Ok(g) => g,
+            Err(err) => {
+                // 双开时图形提示（而不是只在控制台打印）
+                show_already_running();
+                return Err(err);
+            }
+        };
+    }
+    let ctrl: Shared = Arc::new(Controller::new(config, silent, app_icon())?);
     // 启动时后台检查更新（仅在配置了更新源且开启自动检查时）。
     // 注意：先读配置并释放锁再触发——check_update 内部会再次读配置，持锁调用会死锁。
     let should_check = {
@@ -77,17 +103,9 @@ fn run() -> Result<()> {
     if should_check {
         ctrl.check_update();
     }
-    let _tray = tray_icon()?;
-    // 托盘提示显示实际生效的快捷键（可能与配置不同：被占用时回退）
-    {
-        let tooltip = ctrl
-            .hotkey_text
-            .lock()
-            .unwrap()
-            .clone()
-            .map(|t| format!("FeatherOCR · {t} 截图"))
-            .unwrap_or_else(|| "FeatherOCR · 托盘菜单截图".into());
-        let _ = _tray.set_tooltip(Some(tooltip));
+    // 托盘（含「最近截图」子菜单）。静默 CLI 不需要托盘（也不弹窗）。
+    if !silent {
+        ctrl.build_tray()?;
     }
     let startup_ms = START.elapsed().as_secs_f32() * 1000.0;
     tracing::info!("FeatherOCR 托盘就绪：{startup_ms:.1} ms");
@@ -111,8 +129,17 @@ fn run() -> Result<()> {
         }
     }
 
+    // 命令行 --ocr：启动即发起一次选区（等同按快捷键；静默模式识别后复制并退出）。
+    // 静默 CLI 始终用交互式选区覆盖层，杜绝第三方程序静默抓屏。
+    if ocr {
+        ctrl.start_selection(Trigger::Cli);
+    }
+
     // 调试：FEATHEROCR_SHOW_ON_START=1 启动即弹窗（正常启动隐藏在托盘）
     let mut show_now = std::env::var_os("FEATHEROCR_SHOW_ON_START").is_some();
+    if silent {
+        show_now = false;
+    }
     let bench_once = std::env::var_os("FEATHEROCR_BENCH_ONCE").is_some();
     let mut bench_sessions = 0;
     loop {
@@ -141,7 +168,11 @@ fn run() -> Result<()> {
             break;
         }
     }
-    Ok(())
+    // 静默 CLI：退出码由 Controller 记录（0 成功 / 1 错误 / 2 取消选区）
+    if silent {
+        return Ok(ctrl.exit_code());
+    }
+    Ok(0)
 }
 
 /// GUI 阶段：创建 eframe 窗口，展示结果/设置；用户关窗后返回（eframe 整体销毁）。
@@ -445,6 +476,24 @@ impl FeatherApp {
                         cfg.auto_copy = auto_copy;
                         changed = true;
                     }
+                    let mut silent_small = cfg.silent_small;
+                    if ui.checkbox(&mut silent_small, "小选区静默复制（不弹窗，托盘提示）").changed() {
+                        cfg.silent_small = silent_small;
+                        changed = true;
+                    }
+                    let mut warmup = cfg.warmup;
+                    if ui.checkbox(&mut warmup, "启动时后台预热模型（首次截图更快）").changed() {
+                        cfg.warmup = warmup;
+                        changed = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(
+                            "选区很小（≤20 万像素）或文字很少（≤40 字）时直接复制并给托盘提示，\
+                             不打断操作；大选区仍弹结果窗。需开启自动复制。立即生效。",
+                        )
+                        .weak()
+                        .small(),
+                    );
                     let mut show_timing = cfg.show_timing;
                     if ui.checkbox(&mut show_timing, "结果页显示各阶段耗时").changed() {
                         cfg.show_timing = show_timing;
@@ -652,6 +701,7 @@ impl eframe::App for FeatherApp {
         self.ctrl.drain_worker();
         self.ctrl.drain_ctrl();
         self.ctrl.poll_menus();
+        self.ctrl.refresh_tooltip();
         // 窗口已打开：清除陈旧的弹窗请求（避免关窗后立刻又弹）
         let _ = self.ctrl.take_window_request();
         // GUI 阶段托盘菜单点"退出"：随窗口一起结束

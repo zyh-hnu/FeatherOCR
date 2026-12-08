@@ -33,6 +33,8 @@ pub enum Trigger {
     ResultWindow,
     /// 调试自检（FEATHEROCR_BENCH_ONCE 的自动抓屏）。
     Bench,
+    /// 命令行唤起（--ocr / --ocr --silent）。
+    Cli,
 }
 
 impl Trigger {
@@ -44,6 +46,7 @@ impl Trigger {
             Self::Onboarding => "onboarding",
             Self::ResultWindow => "result_window",
             Self::Bench => "bench",
+            Self::Cli => "cli",
         }
     }
 }
@@ -71,7 +74,7 @@ pub enum WorkerEvent {
 }
 
 /// 在工作目录及其祖先、可执行文件目录及其祖先里查找 `models/pp-ocrv5-mobile`。
-fn find_dir(leaf: &str) -> Option<PathBuf> {
+pub(crate) fn find_dir(leaf: &str) -> Option<PathBuf> {
     let mut bases = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
         bases.push(cwd);
@@ -90,10 +93,47 @@ fn find_dir(leaf: &str) -> Option<PathBuf> {
     None
 }
 
+/// 解析并缓存模型 / DLL 绝对路径（首次启动或缓存失效时）。
+/// 返回是否有变化——调用方据此决定是否写盘。
+pub(crate) fn resolve_paths(cfg: &mut Config) -> bool {
+    let mut changed = false;
+    let models_valid =
+        cfg.models_dir.as_ref().is_some_and(|p| PathBuf::from(p).is_dir());
+    if !models_valid {
+        if let Some(p) = find_dir("models/pp-ocrv5-mobile") {
+            cfg.models_dir = Some(p.to_string_lossy().into_owned());
+            changed = true;
+        }
+    }
+    for (leaf, slot) in [
+        ("vendor/onnxruntime/cpu", &mut cfg.ort_dll_cpu),
+        ("vendor/onnxruntime/directml", &mut cfg.ort_dll_dml),
+    ] {
+        let valid = slot.as_ref().is_some_and(|p| PathBuf::from(p).is_file());
+        if !valid {
+            if let Some(dir) = find_dir(leaf) {
+                let p = dir.join("onnxruntime.dll");
+                if p.is_file() {
+                    *slot = Some(p.to_string_lossy().into_owned());
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
 fn build_config(config: &Config) -> anyhow::Result<EngineConfig> {
-    let models_dir = find_dir("models/pp-ocrv5-mobile").ok_or_else(|| {
-        anyhow::anyhow!("找不到 models/pp-ocrv5-mobile，请先运行 tools/fetch-models.ps1")
-    })?;
+    // 缓存优先，失效则回退到目录扫描（首次启动会先跑 resolve_paths 写入缓存）。
+    let models_dir = config
+        .models_dir
+        .as_ref()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(|| find_dir("models/pp-ocrv5-mobile"))
+        .ok_or_else(|| {
+            anyhow::anyhow!("找不到 models/pp-ocrv5-mobile，请先运行 tools/fetch-models.ps1")
+        })?;
     let provider = match config.provider.as_str() {
         "directml" | "dml" | "gpu" => Provider::DirectMl,
         _ => Provider::Cpu,
@@ -103,16 +143,23 @@ fn build_config(config: &Config) -> anyhow::Result<EngineConfig> {
     } else {
         "vendor/onnxruntime/cpu"
     };
+    let cached_dll = if provider == Provider::DirectMl {
+        config.ort_dll_dml.as_ref()
+    } else {
+        config.ort_dll_cpu.as_ref()
+    };
     // 开发布局：vendor/onnxruntime/{cpu,directml}/onnxruntime.dll；
     // 发行包布局：dll 与 exe 同目录（tools/package.ps1 产出的 zip 即此布局）。
-    let ort_dll = find_dir(dll_dir).map(|dir| dir.join("onnxruntime.dll"));
-    let ort_dll = match ort_dll {
-        Some(p) => Some(p),
-        None => std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join("onnxruntime.dll")))
-            .filter(|p| p.is_file()),
-    };
+    let ort_dll = cached_dll
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| find_dir(dll_dir).map(|dir| dir.join("onnxruntime.dll")))
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("onnxruntime.dll")))
+                .filter(|p| p.is_file())
+        });
 
     let mut engine = EngineConfig::new(models_dir);
     engine.models = ModelFiles::ppocrv5_mobile();
@@ -122,7 +169,13 @@ fn build_config(config: &Config) -> anyhow::Result<EngineConfig> {
 }
 
 /// 启动工作线程，返回发送识别任务的通道。
-pub fn spawn(config: &Config, tx: Sender<WorkerEvent>) -> anyhow::Result<Sender<WorkItem>> {
+/// `warmup`：启动时后台预热模型（加载后立即卸载，模型页留在系统文件缓存，
+/// 首次真实截图的重载成本从约 370 ms 降到约 100 ms）。
+pub fn spawn(
+    config: &Config,
+    warmup: bool,
+    tx: Sender<WorkerEvent>,
+) -> anyhow::Result<Sender<WorkItem>> {
     let engine_config = build_config(config)?;
     let idle = config.idle_unload_secs;
     let insert_cjk_spaces = config.insert_cjk_spaces;
@@ -130,7 +183,7 @@ pub fn spawn(config: &Config, tx: Sender<WorkerEvent>) -> anyhow::Result<Sender<
 
     std::thread::Builder::new()
         .name("featherocr-engine".into())
-        .spawn(move || run(engine_config, idle, insert_cjk_spaces, task_rx, tx))?;
+        .spawn(move || run(engine_config, idle, insert_cjk_spaces, warmup, task_rx, tx))?;
     Ok(task_tx)
 }
 
@@ -138,10 +191,25 @@ fn run(
     engine_config: EngineConfig,
     idle_secs: u64,
     insert_cjk_spaces: bool,
+    warmup: bool,
     rx: Receiver<WorkItem>,
     tx: Sender<WorkerEvent>,
 ) {
     let mut engine = Engine::new(engine_config);
+    if warmup {
+        // 预热：加载后立即卸载。这一过程让 ORT 运行时、dll 与模型页
+        // 全部落进系统文件缓存；物理内存立即回落（unload），但首次真实
+        // 截图的模型重载会显著变快。
+        match engine.load(false) {
+            Ok(()) => {
+                engine.unload();
+                tracing::debug!("预热完成（已卸载），模型页留在文件缓存");
+            }
+            Err(e) => tracing::warn!("预热失败（首次识别时再加载）：{e}"),
+        }
+    }
+    // 跨识别复用的整图缓冲（容量按历史最大值增长，减少峰值期反复 malloc）。
+    let mut scratch = featherocr_engine::Scratch::default();
     let mut last_work: Option<Instant> = None;
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
@@ -154,12 +222,13 @@ fn run(
                     trigger: item.trigger,
                 };
                 let opts = RecognizeOptions { insert_cjk_spaces, ..RecognizeOptions::default() };
-                let result = engine.recognize_bgra(
+                let result = engine.recognize_bgra_with(
                     item.frame.width,
                     item.frame.height,
                     item.frame.stride,
                     &item.frame.bgra,
                     &opts,
+                    &mut scratch,
                 );
                 let end_to_end_ms = item.hotkey_at.elapsed().as_secs_f32() * 1000.0;
                 if tx.send(WorkerEvent::Recognized { result, end_to_end_ms, meta }).is_err() {

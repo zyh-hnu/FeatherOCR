@@ -78,6 +78,14 @@ pub struct DetTiming {
 /// 文本检测器。
 pub struct Detector {
     session: Session,
+    /// 跨调用复用的后处理缓冲（引擎单线程串行访问，无并发问题）。
+    scratch: DetScratch,
+}
+
+/// DBNet 后处理热路径缓冲：容量按历史最大值增长，避免每次识别反复 malloc。
+struct DetScratch {
+    /// 二值化 mask（复用）。
+    mask: Vec<u8>,
 }
 
 impl std::fmt::Debug for Detector {
@@ -100,7 +108,7 @@ pub fn det_input_size(width: u32, height: u32, limit: SideLimit) -> (u32, u32) {
 
 impl Detector {
     pub fn new(session: Session) -> Self {
-        Self { session }
+        Self { session, scratch: DetScratch { mask: Vec::new() } }
     }
 
     /// 对一张 RGB 图做文本检测。
@@ -151,6 +159,7 @@ impl Detector {
             src_width as f32 / rw as f32,
             src_height as f32 / rh as f32,
             params,
+            &mut self.scratch.mask,
         );
         let t3 = Instant::now();
 
@@ -195,6 +204,7 @@ fn mean_prob_in_rect(probs: &[f32], w: usize, h: usize, rect: RotatedRect) -> f3
 }
 
 /// DBNet 后处理。`probs` 为 `[h][w]` 行优先概率图；`(sx, sy)` 为检测图 → 原图的缩放系数。
+/// `mask_out` 为调用方提供的复用缓冲（写入二值化 mask）。
 pub fn decode_db(
     probs: &[f32],
     w: usize,
@@ -202,9 +212,14 @@ pub fn decode_db(
     sx: f32,
     sy: f32,
     p: &DetParams,
+    mask_out: &mut Vec<u8>,
 ) -> Vec<DetBox> {
-    let mask: Vec<u8> = probs.iter().map(|&v| u8::from(v > p.thresh)).collect();
-    let comps = Components::label(&mask, w, h, 1, p.max_candidates);
+    mask_out.clear();
+    mask_out.resize(w * h, 0u8);
+    for (i, &v) in probs.iter().enumerate() {
+        mask_out[i] = u8::from(v > p.thresh);
+    }
+    let comps = Components::label(mask_out.as_slice(), w, h, 1, p.max_candidates);
     let mut out = Vec::new();
     for i in 0..comps.len() {
         let pts: Vec<Point> =
@@ -256,6 +271,12 @@ mod tests {
         RotatedRect { center: Point::new(cx, cy), width: w, height: h, angle: 0.0 }
     }
 
+    /// 测试便捷包装：自动提供复用 mask 缓冲。
+    fn db(probs: &[f32], w: usize, h: usize, sx: f32, sy: f32, p: &DetParams) -> Vec<DetBox> {
+        let mut mask = Vec::new();
+        decode_db(probs, w, h, sx, sy, p, &mut mask)
+    }
+
     #[test]
     fn det_input_size_limits() {
         assert_eq!(det_input_size(1920, 1080, SideLimit::Max(1024)), (1024, 576), "长边缩到 1024");
@@ -297,7 +318,7 @@ mod tests {
             }
         }
         let p = DetParams::default();
-        let boxes = decode_db(&probs, w, h, 1.0, 1.0, &p);
+        let boxes = db(&probs, w, h, 1.0, 1.0, &p);
         assert_eq!(boxes.len(), 1, "应恰好检测出一个文本框");
         let r = boxes[0].rect;
         assert!(
@@ -322,9 +343,9 @@ mod tests {
             }
         }
         let p = DetParams::default();
-        assert!(decode_db(&probs, w, h, 1.0, 1.0, &p).is_empty(), "低置信度块应被过滤");
+        assert!(db(&probs, w, h, 1.0, 1.0, &p).is_empty(), "低置信度块应被过滤");
         let p2 = DetParams { box_thresh: 0.3, ..p };
-        let boxes = decode_db(&probs, w, h, 1.0, 1.0, &p2);
+        let boxes = db(&probs, w, h, 1.0, 1.0, &p2);
         assert_eq!(boxes.len(), 1, "放宽阈值后应保留一个");
     }
 
@@ -343,7 +364,7 @@ mod tests {
             }
         }
         let p = DetParams::default();
-        let boxes = decode_db(&probs, w, h, 2.0, 4.0, &p);
+        let boxes = db(&probs, w, h, 2.0, 4.0, &p);
         assert_eq!(boxes.len(), 2);
         assert!(boxes[0].rect.center.x > boxes[1].rect.center.x, "应按 y 再按 x 排序：上面的框先");
         let b = boxes[1].rect;
@@ -358,8 +379,8 @@ mod tests {
     #[test]
     fn decode_db_empty_and_max_candidates() {
         let p = DetParams::default();
-        assert!(decode_db(&vec![0.0f32; 1024], 32, 32, 1.0, 1.0, &p).is_empty());
-        assert!(decode_db(&[], 0, 0, 1.0, 1.0, &p).is_empty(), "空图不 panic");
+        assert!(db(&vec![0.0f32; 1024], 32, 32, 1.0, 1.0, &p).is_empty());
+        assert!(db(&[], 0, 0, 1.0, 1.0, &p).is_empty(), "空图不 panic");
         let (w, h) = (64usize, 32usize);
         let mut probs = vec![0.0f32; w * h];
         for y in 8..16 {
@@ -368,9 +389,9 @@ mod tests {
             }
         }
         let p1 = DetParams { max_candidates: 1, ..p };
-        assert_eq!(decode_db(&probs, w, h, 1.0, 1.0, &p1).len(), 1);
+        assert_eq!(db(&probs, w, h, 1.0, 1.0, &p1).len(), 1);
         let p0 = DetParams { max_candidates: 0, ..p };
-        assert!(decode_db(&probs, w, h, 1.0, 1.0, &p0).is_empty(), "max_candidates=0 应无结果");
+        assert!(db(&probs, w, h, 1.0, 1.0, &p0).is_empty(), "max_candidates=0 应无结果");
     }
 
     #[test]
