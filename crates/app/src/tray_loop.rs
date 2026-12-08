@@ -6,9 +6,11 @@
 
 #![allow(unsafe_code)]
 
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
+use tray_icon::TrayIcon;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
 };
@@ -24,7 +26,7 @@ pub enum TrayOutcome {
 }
 
 /// 泵消息直到需要弹窗或退出。每轮：泵 Win32 消息 → 排空各事件 channel。
-pub fn run(ctrl: &Shared) -> TrayOutcome {
+pub fn run(ctrl: &Shared, tray: &Mutex<Option<TrayIcon>>) -> TrayOutcome {
     let mut msg = MSG::default();
     loop {
         // SAFETY: msg 在本函数栈上；PeekMessage/Translate/Dispatch 是标准消息泵用法，
@@ -39,7 +41,12 @@ pub fn run(ctrl: &Shared) -> TrayOutcome {
         ctrl.drain_worker();
         ctrl.drain_ctrl();
         ctrl.poll_menus();
-        ctrl.refresh_tooltip();
+        if ctrl.take_tray_request()
+            && let Err(err) = ctrl.build_tray(tray)
+        {
+            tracing::warn!("重建托盘失败：{err}");
+        }
+        ctrl.refresh_tooltip(tray);
         if ctrl.take_quit() {
             return TrayOutcome::Quit;
         }

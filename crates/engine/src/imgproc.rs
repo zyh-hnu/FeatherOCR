@@ -60,13 +60,7 @@ pub fn bgra_to_rgb(width: u32, height: u32, stride: u32, bgra: &[u8]) -> RgbImag
 }
 
 /// 同 [`bgra_to_rgb`]，但写入调用方提供的缓冲（容量不足时扩容，之后跨调用复用）。
-pub fn bgra_to_rgb_into(
-    width: u32,
-    height: u32,
-    stride: u32,
-    bgra: &[u8],
-    out: &mut RgbImage,
-) {
+pub fn bgra_to_rgb_into(width: u32, height: u32, stride: u32, bgra: &[u8], out: &mut RgbImage) {
     assert!(stride >= width * 4, "stride {stride} 必须 ≥ width*4 = {}", width * 4);
     let w = width as usize;
     let h = height as usize;
@@ -338,12 +332,7 @@ pub fn to_chw_padded_into_slice(
     assert!(out_width >= src.width, "out_width {out_width} 必须 ≥ 源宽度 {}", src.width);
     let (h, w) = (src.height as usize, src.width as usize);
     let ow = out_width as usize;
-    assert!(
-        out.len() >= ow * h * 3,
-        "out 长度 {} 不足，至少需要 {}",
-        out.len(),
-        ow * h * 3
-    );
+    assert!(out.len() >= ow * h * 3, "out 长度 {} 不足，至少需要 {}", out.len(), ow * h * 3);
     for y in 0..h {
         for x in 0..w {
             let i = (y * w + x) * 3;

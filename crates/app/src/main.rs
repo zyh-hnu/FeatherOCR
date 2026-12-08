@@ -23,15 +23,13 @@ mod tray_loop;
 mod update;
 mod worker;
 
-use std::sync::Arc;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use eframe::egui;
-use state::{Controller, MENU_CAPTURE, MENU_QUIT, MENU_SETTINGS, Shared, UpdateState, View};
+use state::{Controller, Shared, UpdateState, View};
 use tray_icon::TrayIcon;
-use tray_icon::menu::{Menu, MenuId, MenuItem};
 use tray_loop::TrayOutcome;
 use worker::Trigger;
 
@@ -77,10 +75,10 @@ fn run() -> Result<i32> {
     });
     // 模型/DLL 路径缓存：首次启动或缓存失效时解析一次并写盘，
     // 避免每次启动向上扫多级目录。
-    if crate::worker::resolve_paths(&mut config) {
-        if let Err(err) = config.save() {
-            tracing::warn!("保存路径缓存失败：{err}");
-        }
+    if crate::worker::resolve_paths(&mut config)
+        && let Err(err) = config.save()
+    {
+        tracing::warn!("保存路径缓存失败：{err}");
     }
     // 静默 CLI 是短命进程：不占用单实例（无托盘/快捷键冲突，可与常驻实例并存）
     if !silent {
@@ -103,9 +101,12 @@ fn run() -> Result<i32> {
     if should_check {
         ctrl.check_update();
     }
+    // 托盘句柄槽位：TrayIcon 含 Rc（非 Send/Sync），不能放进 Controller 或 GUI App；
+    // 由托盘阶段持有，Controller 通过 tray_request 标记请求重建。
+    let tray_slot: Mutex<Option<TrayIcon>> = Mutex::new(None);
     // 托盘（含「最近截图」子菜单）。静默 CLI 不需要托盘（也不弹窗）。
     if !silent {
-        ctrl.build_tray()?;
+        ctrl.build_tray(&tray_slot)?;
     }
     let startup_ms = START.elapsed().as_secs_f32() * 1000.0;
     tracing::info!("FeatherOCR 托盘就绪：{startup_ms:.1} ms");
@@ -144,7 +145,7 @@ fn run() -> Result<i32> {
     let mut bench_sessions = 0;
     loop {
         if !show_now {
-            match tray_loop::run(&ctrl) {
+            match tray_loop::run(&ctrl, &tray_slot) {
                 TrayOutcome::Quit => break,
                 TrayOutcome::ShowWindow => {}
             }
@@ -701,7 +702,6 @@ impl eframe::App for FeatherApp {
         self.ctrl.drain_worker();
         self.ctrl.drain_ctrl();
         self.ctrl.poll_menus();
-        self.ctrl.refresh_tooltip();
         // 窗口已打开：清除陈旧的弹窗请求（避免关窗后立刻又弹）
         let _ = self.ctrl.take_window_request();
         // GUI 阶段托盘菜单点"退出"：随窗口一起结束
@@ -961,29 +961,6 @@ fn icon_glyph(px: f32, py: f32) -> bool {
     rows.iter().any(|&(ry, rw)| py >= ry && py <= ry + 12.0 && px >= 86.0 && px <= 86.0 + rw)
 }
 
-/// 生成托盘图标与菜单（截图 / 设置… / 退出）。
-fn tray_icon() -> Result<TrayIcon> {
-    // 与窗口图标同一份程序化绘制（app_icon）：托盘和任务栏视觉统一。
-    let data = app_icon();
-    let icon = tray_icon::Icon::from_rgba(data.rgba, data.width, data.height)
-        .context("创建托盘图标失败")?;
-
-    let menu = Menu::new();
-    let capture = MenuItem::with_id(MenuId::from(MENU_CAPTURE), "截图", true, None);
-    let settings = MenuItem::with_id(MenuId::from(MENU_SETTINGS), "设置…", true, None);
-    let quit = MenuItem::with_id(MenuId::from(MENU_QUIT), "退出", true, None);
-    menu.append(&capture).context("创建托盘菜单失败")?;
-    menu.append(&settings).context("创建托盘菜单失败")?;
-    menu.append(&quit).context("创建托盘菜单失败")?;
-
-    tray_icon::TrayIconBuilder::new()
-        .with_icon(icon)
-        .with_menu(Box::new(menu))
-        .with_tooltip("FeatherOCR · 截图取字")
-        .build()
-        .context("创建系统托盘失败")
-}
-
 /// 识别失败时给出可操作的处理指引；无法归类时返回 `None`。
 fn error_hint(err: &anyhow::Error) -> Option<String> {
     let msg = format!("{err:#}");
@@ -1017,8 +994,16 @@ fn error_hint(err: &anyhow::Error) -> Option<String> {
 fn bench() -> Result<()> {
     let config = Config::load().unwrap_or_default();
     let t0 = Instant::now();
-    // 与真实启动一致：托盘创建（此时无 eframe/GL/字体）
-    let _tray = tray_icon()?;
+    // 与真实启动一致：托盘创建（此时无 eframe/GL/字体）。
+    // 仅测量开销，不需要菜单项。
+    let data = app_icon();
+    let icon = tray_icon::Icon::from_rgba(data.rgba, data.width, data.height)
+        .context("创建托盘图标失败")?;
+    let _tray = tray_icon::TrayIconBuilder::new()
+        .with_icon(icon)
+        .with_tooltip("FeatherOCR · 截图取字")
+        .build()
+        .context("创建系统托盘失败")?;
     let tray_ready_ms = t0.elapsed().as_secs_f32() * 1000.0;
 
     let mut engine = worker::engine_for_bench(&config)?;

@@ -97,26 +97,21 @@ pub(crate) fn find_dir(leaf: &str) -> Option<PathBuf> {
 /// 返回是否有变化——调用方据此决定是否写盘。
 pub(crate) fn resolve_paths(cfg: &mut Config) -> bool {
     let mut changed = false;
-    let models_valid =
-        cfg.models_dir.as_ref().is_some_and(|p| PathBuf::from(p).is_dir());
-    if !models_valid {
-        if let Some(p) = find_dir("models/pp-ocrv5-mobile") {
-            cfg.models_dir = Some(p.to_string_lossy().into_owned());
-            changed = true;
-        }
+    let models_valid = cfg.models_dir.as_ref().is_some_and(|p| PathBuf::from(p).is_dir());
+    if !models_valid && let Some(p) = find_dir("models/pp-ocrv5-mobile") {
+        cfg.models_dir = Some(p.to_string_lossy().into_owned());
+        changed = true;
     }
     for (leaf, slot) in [
         ("vendor/onnxruntime/cpu", &mut cfg.ort_dll_cpu),
         ("vendor/onnxruntime/directml", &mut cfg.ort_dll_dml),
     ] {
         let valid = slot.as_ref().is_some_and(|p| PathBuf::from(p).is_file());
-        if !valid {
-            if let Some(dir) = find_dir(leaf) {
-                let p = dir.join("onnxruntime.dll");
-                if p.is_file() {
-                    *slot = Some(p.to_string_lossy().into_owned());
-                    changed = true;
-                }
+        if !valid && let Some(dir) = find_dir(leaf) {
+            let p = dir.join("onnxruntime.dll");
+            if p.is_file() {
+                *slot = Some(p.to_string_lossy().into_owned());
+                changed = true;
             }
         }
     }

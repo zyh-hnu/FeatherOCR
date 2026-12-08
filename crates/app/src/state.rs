@@ -11,6 +11,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use eframe::egui;
 
 use arboard::Clipboard;
@@ -100,17 +101,21 @@ pub struct Controller {
     window_request: AtomicBool,
     /// 命令行静默模式的进程退出码（0 成功 / 1 错误 / 2 取消选区）。
     exit_code: AtomicI32,
-    /// 托盘图标（「最近截图」子菜单变化时整体重建）。
-    tray: Mutex<Option<TrayIcon>>,
+    /// 托盘需要重建（「最近截图」子菜单变化时置位；托盘句柄在 Controller 外部，
+    /// 由 main 持有——TrayIcon 含 Rc，不能跨线程）。
+    tray_request: AtomicBool,
     /// 托盘图标程序化绘制数据（重建托盘时复用）。
     icon_data: egui::IconData,
     /// 最近 N 次成功识别（托盘子菜单展示，单击重新复制）。
     recent: Mutex<VecDeque<RecentItem>>,
     recent_seq: AtomicU64,
-    /// 托盘气泡提示（静默复制 / 最近截图点击的反馈），带过期时间。
+    /// 托盘气泡提示（静默复制 / 最近截图点击的反馈），带过期时间；由 refresh_tooltip 应用。
     flash_tooltip: Mutex<Option<(String, Instant)>>,
-    /// 当前托盘 tooltip 文本（用于过期后恢复基础提示）。
-    tooltip_now: Mutex<String>,
+    tx_work: Sender<WorkItem>,
+    tx_ctrl: Sender<SelectionDone>,
+    rx_ctrl: Mutex<Receiver<SelectionDone>>,
+    rx_hotkey: Mutex<Receiver<()>>,
+    rx_work: Mutex<Receiver<WorkerEvent>>,
     /// 更新流程状态。
     update_state: Mutex<UpdateState>,
     /// 检查/应用更新进行中（防重入）。
@@ -131,18 +136,11 @@ impl Controller {
         // 全局快捷键线程（WM_HOTKEY 只投递给注册线程，见 hotkey.rs）。
         // 静默 CLI 是短命进程，无需注册快捷键，也避免与常驻实例冲突。
         let (tx_hotkey, rx_hotkey) = std::sync::mpsc::channel::<()>();
-        let hotkey_text = if silent {
-            None
-        } else {
-            crate::hotkey::spawn(&config.hotkey, tx_hotkey)?
-        };
+        let hotkey_text =
+            if silent { None } else { crate::hotkey::spawn(&config.hotkey, tx_hotkey)? };
 
         let (tx_ctrl, rx_ctrl) = std::sync::mpsc::channel::<SelectionDone>();
-        let initial_view = if silent || config.onboarded {
-            View::Result
-        } else {
-            View::Onboarding
-        };
+        let initial_view = if silent || config.onboarded { View::Result } else { View::Onboarding };
         let registered = hotkey_text.clone();
         let status = if silent {
             "就绪 · 命令行静默模式".into()
@@ -167,12 +165,16 @@ impl Controller {
             quit: AtomicBool::new(false),
             window_request: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
-            tray: Mutex::new(None),
+            tray_request: AtomicBool::new(false),
             icon_data,
             recent: Mutex::new(VecDeque::new()),
             recent_seq: AtomicU64::new(0),
             flash_tooltip: Mutex::new(None),
-            tooltip_now: Mutex::new(String::new()),
+            tx_work,
+            tx_ctrl,
+            rx_ctrl: Mutex::new(rx_ctrl),
+            rx_hotkey: Mutex::new(rx_hotkey),
+            rx_work: Mutex::new(rx_work),
             update_state: Mutex::new(UpdateState::Idle),
             update_busy: AtomicBool::new(false),
         };
@@ -355,8 +357,11 @@ impl Controller {
                                 };
                             *self.status.lock().unwrap() = copy_status;
                         } else {
-                            *self.status.lock().unwrap() =
-                                if trimmed.is_empty() { "未识别到文字".into() } else { "识别完成".into() };
+                            *self.status.lock().unwrap() = if trimmed.is_empty() {
+                                "未识别到文字".into()
+                            } else {
+                                "识别完成".into()
+                            };
                         }
                         *self.result.lock().unwrap() = text.clone();
                         *self.error_hint.lock().unwrap() = None;
@@ -529,6 +534,10 @@ impl Controller {
         self.window_request.swap(false, Ordering::SeqCst)
     }
 
+    pub fn take_tray_request(&self) -> bool {
+        self.tray_request.swap(false, Ordering::SeqCst)
+    }
+
     pub fn set_quit(&self) {
         self.quit.store(true, Ordering::SeqCst);
     }
@@ -560,19 +569,19 @@ impl Controller {
     }
 
     /// （重建）创建托盘图标与菜单，替换旧托盘。最近截图子菜单含当前条目。
-    pub fn build_tray(&self) -> anyhow::Result<()> {
+    /// `tray` 为托盘句柄槽位（由 main 持有；TrayIcon 含 Rc，不能放进 Controller）。
+    pub fn build_tray(&self, tray: &Mutex<Option<TrayIcon>>) -> anyhow::Result<()> {
         let data = self.icon_data.clone();
-        let icon = Icon::from_rgba(data.rgba, data.width, data.height)
-            .context("创建托盘图标失败")?;
+        let icon =
+            Icon::from_rgba(data.rgba, data.width, data.height).context("创建托盘图标失败")?;
         let menu = self.build_menu()?;
-        let tray = TrayIconBuilder::new()
+        let new_tray = TrayIconBuilder::new()
             .with_icon(icon)
             .with_menu(Box::new(menu))
             .with_tooltip(self.base_tooltip())
             .build()
             .context("创建系统托盘失败")?;
-        *self.tray.lock().unwrap() = Some(tray);
-        *self.tooltip_now.lock().unwrap() = self.base_tooltip();
+        *tray.lock().unwrap() = Some(new_tray);
         Ok(())
     }
 
@@ -588,7 +597,8 @@ impl Controller {
         let recent = self.recent.lock().unwrap();
         let sub = Submenu::new("最近截图", true);
         if recent.is_empty() {
-            let empty = MenuItem::with_id(MenuId::from("recent-empty"), "（暂无截图）", false, None);
+            let empty =
+                MenuItem::with_id(MenuId::from("recent-empty"), "（暂无截图）", false, None);
             sub.append(&empty).context("创建托盘菜单失败")?;
         } else {
             for item in recent.iter() {
@@ -612,6 +622,7 @@ impl Controller {
     }
 
     /// 记录最近截图（同一文本视为同一次，仅刷新排序；保留 RECENT_MAX 条）。
+    /// 托盘「最近截图」子菜单变化时置 `tray_request`，由消息泵重建托盘。
     pub fn push_recent(&self, text: String, w: u32, h: u32) {
         let mut text = text;
         if text.chars().count() > 2000 {
@@ -619,50 +630,46 @@ impl Controller {
         }
         let seq = self.recent_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let mut recent = self.recent.lock().unwrap();
-        if let Some(front) = recent.front_mut() {
-            if front.text == text {
-                front.seq = seq;
-                return;
-            }
+        if let Some(front) = recent.front_mut()
+            && front.text == text
+        {
+            front.seq = seq;
+            self.tray_request.store(true, Ordering::SeqCst);
+            return;
         }
         recent.push_front(RecentItem { seq, text, w, h });
         while recent.len() > RECENT_MAX {
             recent.pop_back();
         }
+        self.tray_request.store(true, Ordering::SeqCst);
     }
 
-    /// 托盘气泡提示：立即显示，FLASH_DURATION 后恢复基础 tooltip。
+    /// 托盘气泡提示：记录待显示内容，由 refresh_tooltip 在下一轮消息泵应用。
     pub fn flash(&self, msg: &str) {
-        let msg = msg.to_string();
         *self.flash_tooltip.lock().unwrap() =
-            Some((msg.clone(), Instant::now() + FLASH_DURATION));
-        self.apply_tooltip(&msg);
+            Some((msg.to_string(), Instant::now() + FLASH_DURATION));
     }
 
-    /// 过期则恢复基础 tooltip（消息泵每轮调用，廉价）。
-    pub fn refresh_tooltip(&self) {
-        let expired = {
-            let flash = self.flash_tooltip.lock().unwrap();
-            match flash.as_ref() {
-                Some((_, until)) => Instant::now() >= *until,
-                None => true,
+    /// 应用/恢复 tooltip（消息泵每轮调用）：有未过期的气泡 → 应用；
+    /// 否则恢复基础 tooltip。
+    pub fn refresh_tooltip(&self, tray: &Mutex<Option<TrayIcon>>) {
+        let tip = {
+            let mut flash = self.flash_tooltip.lock().unwrap();
+            if let Some((msg, until)) = flash.as_ref() {
+                if Instant::now() < *until {
+                    Some(msg.clone())
+                } else {
+                    *flash = None;
+                    None
+                }
+            } else {
+                None
             }
         };
-        if expired {
-            let mut flash = self.flash_tooltip.lock().unwrap();
-            if flash.is_some() {
-                *flash = None;
-                let base = self.base_tooltip();
-                self.apply_tooltip(&base);
-            }
+        let tip = tip.unwrap_or_else(|| self.base_tooltip());
+        if let Some(t) = tray.lock().unwrap().as_ref() {
+            let _ = t.set_tooltip(Some(tip));
         }
-    }
-
-    fn apply_tooltip(&self, tip: &str) {
-        if let Some(tray) = self.tray.lock().unwrap().as_ref() {
-            let _ = tray.set_tooltip(Some(tip.to_string()));
-        }
-        *self.tooltip_now.lock().unwrap() = tip.to_string();
     }
 
     // ---------- 配置 ----------
@@ -793,6 +800,9 @@ fn is_small(w: u32, h: u32, chars: usize) -> bool {
     (w as u64 * h as u64) <= SMALL_AREA_PX || chars <= SMALL_CHARS
 }
 
+/// Arc 便捷别名（App 与消息泵共享同一控制器）。
+pub type Shared = Arc<Controller>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -817,6 +827,3 @@ mod tests {
         assert!(!is_small(501, 401, 80));
     }
 }
-
-/// Arc 便捷别名（App 与消息泵共享同一控制器）。
-pub type Shared = Arc<Controller>;

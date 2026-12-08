@@ -151,7 +151,9 @@ impl Recognizer {
         // 1. 裁剪 + 缩放，按宽度分桶（复用 scratch 缓冲，避免逐行 malloc）
         let mut buckets: Vec<(u32, Vec<usize>)> = Vec::new(); // (桶宽, 行下标)
         self.scratch.resized.clear();
-        self.scratch.resized.resize(rects.len(), RgbImage { width: 0, height: 0, data: Vec::new() });
+        self.scratch
+            .resized
+            .resize(rects.len(), RgbImage { width: 0, height: 0, data: Vec::new() });
         for (i, rect) in rects.iter().enumerate() {
             let w = rect.width.ceil().clamp(1.0, 8192.0) as u32;
             let h = rect.height.ceil().clamp(1.0, 8192.0) as u32;
@@ -274,10 +276,7 @@ mod tests {
         // 预算很大但行数兜底 = 3 → 每批最多 3 行
         let idxs: Vec<usize> = (0..8).collect();
         let batches = batch_split(&idxs, 1, 1_000_000, 3);
-        assert_eq!(
-            batches.iter().map(|b| b.len()).collect::<Vec<_>>(),
-            vec![3, 3, 2]
-        );
+        assert_eq!(batches.iter().map(|b| b.len()).collect::<Vec<_>>(), vec![3, 3, 2]);
         // 空输入不给任何批
         assert!(batch_split(&[], 1, 100, 8).is_empty());
     }
