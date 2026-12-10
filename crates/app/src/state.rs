@@ -585,6 +585,11 @@ impl Controller {
 
     // ---------- 窗口与退出信号 ----------
 
+    /// 托盘图标像素数据（GUI 窗口复用，避免重复采样计算）。
+    pub fn icon_data(&self) -> egui::IconData {
+        self.icon_data.clone()
+    }
+
     pub fn request_window(&self) {
         self.window_request.store(true, Ordering::SeqCst);
     }
