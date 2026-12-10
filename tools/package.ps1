@@ -82,7 +82,12 @@ if (-not $SkipVerify) {
     if (Test-Path $verify) { Remove-Item $verify -Recurse -Force }
     Expand-Archive $zip $verify
     Write-Host "`n[verify] 在 $verify 运行 --bench（发行布局 + 真实识别）…"
-    $benchOut = & (Join-Path $verify "$name\featherocr-app.exe") --bench 2>&1
+    # release 是 GUI 子系统：`& exe` 不会等待、也拿不到输出，改用 Start-Process -Wait 重定向到文件
+    $outF = Join-Path $env:TEMP "featherocr-bench-out.txt"
+    $errF = Join-Path $env:TEMP "featherocr-bench-err.txt"
+    Remove-Item $outF, $errF -Force -ErrorAction SilentlyContinue
+    $null = Start-Process -FilePath (Join-Path $verify "$name\featherocr-app.exe") -ArgumentList '--bench' -Wait -PassThru -NoNewWindow -RedirectStandardOutput $outF -RedirectStandardError $errF
+    $benchOut = @(Get-Content $outF -ErrorAction SilentlyContinue) + @(Get-Content $errF -ErrorAction SilentlyContinue)
     $benchLine = $benchOut | Select-String -Pattern '^\{.*\}' | Select-Object -First 1
     if (-not $benchLine) {
         $benchOut | ForEach-Object { Write-Host "  $_" }
