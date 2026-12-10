@@ -207,7 +207,20 @@ fn run(
     let mut scratch = featherocr_engine::Scratch::default();
     let mut last_work: Option<Instant> = None;
     loop {
-        match rx.recv_timeout(Duration::from_millis(250)) {
+        // 仅在「模型已加载且有最近工作」时才需要定时器（等空闲卸载）；
+        // 其余情况（未加载 / 不卸载 / 刚卸载）直接阻塞接收，线程零唤醒。
+        let idle_wait = if idle_secs > 0 && engine.is_loaded() {
+            last_work.map(|t| {
+                (t + Duration::from_secs(idle_secs)).saturating_duration_since(Instant::now())
+            })
+        } else {
+            None
+        };
+        let received = match idle_wait {
+            Some(wait) => rx.recv_timeout(wait),
+            None => rx.recv().map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
+        };
+        match received {
             Ok(item) => {
                 last_work = Some(Instant::now());
                 let meta = RecognizedMeta {
@@ -229,6 +242,7 @@ fn run(
                 if tx.send(WorkerEvent::Recognized { result, end_to_end_ms, meta }).is_err() {
                     break;
                 }
+                crate::tray_loop::wake();
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if idle_secs > 0
@@ -237,6 +251,7 @@ fn run(
                 {
                     engine.unload();
                     let _ = tx.send(WorkerEvent::Unloaded);
+                    crate::tray_loop::wake();
                     last_work = None;
                 }
             }

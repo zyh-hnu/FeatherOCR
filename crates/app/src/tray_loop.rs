@@ -1,19 +1,29 @@
 //! 托盘阶段的消息泵：不创建任何 GUI（无 eframe、无 GL），常驻内存贴近裸引擎基线。
 //!
 //! tray-icon 与 muda 在构建线程（主线程）创建了隐藏窗口，托盘图标和菜单要工作，
-//! 必须有人泵消息——这里就是那个泵。事件通过 channel 排空，10ms 轮询；
+//! 必须有人泵消息——这里就是那个泵。消息泵是**事件驱动**的：空闲时阻塞在
+//! `MsgWaitForMultipleObjectsEx` 上，零唤醒；只被两类来源唤醒：
+//! 1. Win32 消息（托盘 / 菜单交互）；
+//! 2. 后台线程（快捷键 / 选区 / OCR 工作线程）往 channel 发完事件后调用 [`wake`]。
+//!
+//! 唯一的定时唤醒是托盘气泡提示的过期恢复（见 `Controller::tooltip_timeout`）。
 //! 需要弹结果窗口或退出时返回，由 main 切换阶段。
 
 #![allow(unsafe_code)]
 
-use std::sync::Mutex;
+use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 use tray_icon::TrayIcon;
+use windows::Win32::Foundation::{HANDLE, WAIT_FAILED};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+    DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
+    PeekMessageW, QS_ALLINPUT, TranslateMessage,
 };
+use windows::core::PCWSTR;
 
 use crate::state::Shared;
 
@@ -25,7 +35,64 @@ pub enum TrayOutcome {
     Quit,
 }
 
-/// 泵消息直到需要弹窗或退出。每轮：泵 Win32 消息 → 排空各事件 channel。
+/// 没有唤醒事件（创建失败，极少见）时的兜底轮询间隔。
+const FALLBACK_POLL_MS: u32 = 10;
+
+/// 自动复位的唤醒事件，句柄值存为 usize 以便放进 static（0 = 创建失败）。
+/// 句柄随进程存活、永不关闭。
+static WAKE_EVENT: OnceLock<usize> = OnceLock::new();
+
+fn wake_event() -> Option<HANDLE> {
+    let raw = *WAKE_EVENT.get_or_init(|| {
+        // SAFETY: 参数均合法——无安全属性、自动复位、初始无信号、匿名事件；
+        // 返回的句柄只在本模块使用，进程生命周期内不关闭。
+        unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
+            .map(|h| h.0 as usize)
+            .unwrap_or(0)
+    });
+    (raw != 0).then_some(HANDLE(raw as *mut c_void))
+}
+
+/// 唤醒托盘消息泵：后台线程往 channel 发完事件后调用。
+/// 事件是自动复位的：消息泵不在等待时置位，下一次等待会立即返回，不会丢唤醒。
+/// GUI 阶段调用也无害（只是置位一个无人等待的事件）。
+pub fn wake() {
+    if let Some(handle) = wake_event() {
+        // SAFETY: handle 是 wake_event 创建且永不关闭的有效事件句柄；
+        // SetEvent 可从任意线程调用。
+        let _ = unsafe { SetEvent(handle) };
+    }
+}
+
+/// 阻塞等待工作：唤醒事件置位、Win32 消息到达或超时（`None` = 无限等待）。
+fn wait_for_work(timeout: Option<Duration>) {
+    let event = wake_event();
+    let handles = event.map(|h| [h]);
+    let mut timeout_ms = match timeout {
+        // +1 向上取整，避免提前醒来后空转一轮
+        Some(d) => u32::try_from(d.as_millis().saturating_add(1)).unwrap_or(u32::MAX - 1),
+        None => u32::MAX, // INFINITE
+    };
+    if event.is_none() {
+        timeout_ms = timeout_ms.min(FALLBACK_POLL_MS);
+    }
+    // SAFETY: handles 指向的事件句柄有效（见 wake_event）；MWMO_INPUTAVAILABLE
+    // 保证等待前已在队列里的消息也会立即返回，不会因先 Peek 后 Wait 丢唤醒。
+    let result = unsafe {
+        MsgWaitForMultipleObjectsEx(
+            handles.as_ref().map(|h| h.as_slice()),
+            timeout_ms,
+            QS_ALLINPUT,
+            MWMO_INPUTAVAILABLE,
+        )
+    };
+    if result == WAIT_FAILED {
+        // 防御：等待本身失败时退回短睡眠，避免忙转
+        thread::sleep(Duration::from_millis(u64::from(FALLBACK_POLL_MS)));
+    }
+}
+
+/// 泵消息直到需要弹窗或退出。每轮：泵 Win32 消息 → 排空各事件 channel → 阻塞等待。
 pub fn run(ctrl: &Shared, tray: &Mutex<Option<TrayIcon>>) -> TrayOutcome {
     let mut msg = MSG::default();
     loop {
@@ -53,6 +120,6 @@ pub fn run(ctrl: &Shared, tray: &Mutex<Option<TrayIcon>>) -> TrayOutcome {
         if ctrl.take_window_request() {
             return TrayOutcome::ShowWindow;
         }
-        thread::sleep(Duration::from_millis(10));
+        wait_for_work(ctrl.tooltip_timeout());
     }
 }

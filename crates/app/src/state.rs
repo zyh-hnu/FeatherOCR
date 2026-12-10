@@ -111,6 +111,9 @@ pub struct Controller {
     recent_seq: AtomicU64,
     /// 托盘气泡提示（静默复制 / 最近截图点击的反馈），带过期时间；由 refresh_tooltip 应用。
     flash_tooltip: Mutex<Option<(String, Instant)>>,
+    /// 托盘当前实际生效的 tooltip 文本（缓存，用于去重：文本没变就不再调
+    /// Shell_NotifyIconW；重建托盘时重置为新托盘的基础 tooltip）。
+    applied_tooltip: Mutex<Option<String>>,
     tx_work: Sender<WorkItem>,
     tx_ctrl: Sender<SelectionDone>,
     rx_ctrl: Mutex<Receiver<SelectionDone>>,
@@ -170,6 +173,7 @@ impl Controller {
             recent: Mutex::new(VecDeque::new()),
             recent_seq: AtomicU64::new(0),
             flash_tooltip: Mutex::new(None),
+            applied_tooltip: Mutex::new(None),
             tx_work,
             tx_ctrl,
             rx_ctrl: Mutex::new(rx_ctrl),
@@ -241,6 +245,7 @@ impl Controller {
                 };
                 let capture_ms = t0.elapsed().as_secs_f32() * 1000.0;
                 let _ = tx.send(SelectionDone { frame, error, capture_ms, trigger });
+                crate::tray_loop::wake();
             });
         if let Err(err) = spawned {
             // 复位状态，否则 selecting 卡死、之后永远无法再截图
@@ -517,10 +522,12 @@ impl Controller {
                 _ => {}
             }
         }
-        if let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv()
-            && matches!(event, tray_icon::TrayIconEvent::DoubleClick { .. })
-        {
-            self.start_selection(Trigger::TrayDoubleClick);
+        // 必须排空：托盘还会产生 Enter/Move/Leave 等事件，消息泵不再 10ms 轮询后，
+        // 一轮只取一条会让排在后面的 DoubleClick 卡在 channel 里直到下次唤醒。
+        while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
+            if matches!(event, tray_icon::TrayIconEvent::DoubleClick { .. }) {
+                self.start_selection(Trigger::TrayDoubleClick);
+            }
         }
     }
 
@@ -575,13 +582,16 @@ impl Controller {
         let icon =
             Icon::from_rgba(data.rgba, data.width, data.height).context("创建托盘图标失败")?;
         let menu = self.build_menu()?;
+        let base_tip = self.base_tooltip();
         let new_tray = TrayIconBuilder::new()
             .with_icon(icon)
             .with_menu(Box::new(menu))
-            .with_tooltip(self.base_tooltip())
+            .with_tooltip(base_tip.clone())
             .build()
             .context("创建系统托盘失败")?;
         *tray.lock().unwrap() = Some(new_tray);
+        // 新托盘带的是基础 tooltip；缓存同步，下一轮 refresh_tooltip 才能正确判断是否需要更新
+        *self.applied_tooltip.lock().unwrap() = Some(base_tip);
         Ok(())
     }
 
@@ -667,9 +677,23 @@ impl Controller {
             }
         };
         let tip = tip.unwrap_or_else(|| self.base_tooltip());
-        if let Some(t) = tray.lock().unwrap().as_ref() {
-            let _ = t.set_tooltip(Some(tip));
+        // 去重：文本与托盘当前生效的一致就不动，避免无谓的 Shell_NotifyIconW(NIM_MODIFY)
+        let mut applied = self.applied_tooltip.lock().unwrap();
+        if applied.as_deref() == Some(tip.as_str()) {
+            return;
         }
+        if let Some(t) = tray.lock().unwrap().as_ref()
+            && t.set_tooltip(Some(tip.as_str())).is_ok()
+        {
+            *applied = Some(tip);
+        }
+    }
+
+    /// 消息泵下次必须醒来的最长等待：有未过期的气泡提示时返回剩余时间
+    /// （到点要恢复基础 tooltip），否则 `None`（可无限期休眠）。
+    pub fn tooltip_timeout(&self) -> Option<Duration> {
+        let flash = self.flash_tooltip.lock().unwrap();
+        flash.as_ref().map(|(_, until)| until.saturating_duration_since(Instant::now()))
     }
 
     // ---------- 配置 ----------

@@ -3,6 +3,8 @@
 //! `global-hotkey` 在 Windows 上会创建一个隐藏窗口并用 `RegisterHotKey` 注册，
 //! WM_HOTKEY 只投递给创建它的线程。因此必须在**同一线程**创建 manager、
 //! 注册快捷键并跑消息循环，否则永远收不到按键事件。
+//!
+//! 消息循环用阻塞的 `GetMessageW`：没有按键时线程完全休眠，零唤醒。
 
 #![allow(unsafe_code)]
 
@@ -13,13 +15,11 @@ use std::time::Duration;
 use anyhow::Result;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager};
-use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage, WM_QUIT,
-};
+use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, MSG, TranslateMessage};
 
 /// 启动快捷键线程。返回 `Some(实际注册成功的快捷键字符串)`；
 /// `None` 表示初始化失败或所有候选快捷键都被占用（此时只能用托盘菜单截图）。
-/// 不需要 egui Context 唤醒：托盘阶段 10ms 轮询、GUI 阶段 250ms Tick 都会排空事件。
+/// 事件发出后调 `tray_loop::wake()` 唤醒托盘消息泵；GUI 阶段由 250ms Tick 排空。
 pub fn spawn(configured: &str, tx: Sender<()>) -> Result<Option<String>> {
     let (id_tx, id_rx) = channel::<Option<String>>();
     let configured = configured.to_string();
@@ -52,25 +52,25 @@ pub fn spawn(configured: &str, tx: Sender<()>) -> Result<Option<String>> {
 
         let mut msg = MSG::default();
         loop {
-            // SAFETY: msg 在本线程栈上；只 peek 本线程队列（hwnd=None），取出即处理，
-            // 不跨越 await 或线程边界。PeekMessageW 对空队列返回假值，无副作用。
-            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-                if msg.message == WM_QUIT {
-                    return;
-                }
-                // SAFETY: msg 是刚从本线程队列取出的有效消息；Translate/Dispatch
-                // 是标准消息泵用法，DispatchMessageW 只在本线程内派发。
-                unsafe {
-                    let _ = TranslateMessage(&msg);
-                    let _ = DispatchMessageW(&msg);
-                }
+            // SAFETY: msg 在本线程栈上；GetMessageW 只取本线程队列（hwnd=None）的消息，
+            // 队列为空时阻塞到有消息为止；返回 0 是 WM_QUIT，-1 是错误，都应退出循环。
+            let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+            if ret.0 <= 0 {
+                return;
+            }
+            // SAFETY: msg 是刚从本线程队列取出的有效消息；Translate/Dispatch
+            // 是标准消息泵用法，DispatchMessageW 只在本线程内派发。
+            // WM_HOTKEY 由 global-hotkey 的隐藏窗口过程处理，并写入其事件 channel。
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
             }
             while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
                 if event.id == id {
                     let _ = tx.send(());
+                    crate::tray_loop::wake();
                 }
             }
-            thread::sleep(Duration::from_millis(10));
         }
         // manager 随线程退出而销毁；不需要显式 drop。
     })?;
