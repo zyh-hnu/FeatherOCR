@@ -11,10 +11,13 @@
 //! 所有共享状态在 [state::Controller]；OCR 全程在后台线程，与 GUI 生命周期解耦。
 
 #![deny(unsafe_code)]
+// release 构建走 Windows 子系统：双击/开机自启不弹 cmd 窗口（命令行模式见 console.rs）。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
 mod clipboard_watch;
 mod config;
+mod console;
 mod fonts;
 mod hotkey;
 mod logging;
@@ -41,6 +44,10 @@ static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 fn main() {
     let _ = *START;
+    // 命令行模式需要往终端输出；GUI/托盘模式不碰控制台
+    if std::env::args().any(|a| matches!(a.as_str(), "--ocr" | "--silent" | "--bench")) {
+        console::attach_parent();
+    }
     let code = match run() {
         Ok(code) => code,
         Err(err) => {

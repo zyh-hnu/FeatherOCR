@@ -41,6 +41,7 @@ $unsafeWhitelist = @(
     'crates/app/src/single_instance.rs', # 命名互斥体单实例
     'crates/app/src/hotkey.rs',          # 快捷键消息循环
     'crates/app/src/clipboard_watch.rs', # 剪贴板序号查询（GetClipboardSequenceNumber）
+    'crates/app/src/console.rs',         # 命令行模式附着父进程控制台（AttachConsole）
     'crates/app/src/fonts.rs',           # 字体只读 mmap
     'crates/bench/src/main.rs'           # 进程内存计数
 )
