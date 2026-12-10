@@ -121,7 +121,7 @@ ClearType 的子像素彩边对小字有轻微影响但幅度可接受，合成�
   | memory_pattern=true | 53 | 247 | 20 |
   | env_allocators=false | 54 | 214 | 18 |
   | 两者 | 54 | 247 | 20 |
-- **后续优化方向**（未做）：int8 量化模型、检测输入按内容自适应缩放、rec 分桶更细。
+- **后续优化方向**（已验 int8，见 [research/int8-experiment.md](research/int8-experiment.md)：不可行）：检测输入按内容自适应缩放、rec 分桶更细。
 
 ## 阶段 2：原生界面（2026-12-01）
 
@@ -156,7 +156,7 @@ ClearType 的子像素彩边对小字有轻微影响但幅度可接受，合成�
 2. ✅ **中文字体内存映射**：msyh.ttc 改只读 mmap（文件页），GUI 会话私有 −20 MB，
    且随窗口销毁自动解除映射。
 3. ✅ **识别峰值降分配**（2026-12-07）：整图 RGB / 检测图缓冲改为跨调用复用（`Engine::recognize_bgra_with` + 调用方 `Scratch`）；识别裁剪/缩放缓冲在 `Recognizer` 内复用；det 二值化 mask 复用；rec 组批改为「像素预算」（`pixel_budget=250_000`，≈3 MB f32 张量）切批，`batch_size` 仅作行数兜底，避免极端大图一次顶高峰值。
-4. ⬜ int8 量化模型、检测输入按内容自适应缩放（沿用阶段 0 结论）。
+4. ⬜ 检测输入按内容自适应缩放（沿用阶段 0 结论）。int8 量化模型已于 2026-12-08 实验否决（见 [research/int8-experiment.md](research/int8-experiment.md)）。
 
 ## 真实截图数据集基线（2026-12-03 首批 / 2026-12-05 扩展）
 
