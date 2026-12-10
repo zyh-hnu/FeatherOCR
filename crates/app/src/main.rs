@@ -12,6 +12,8 @@
 
 #![deny(unsafe_code)]
 
+mod autostart;
+mod clipboard_watch;
 mod config;
 mod fonts;
 mod hotkey;
@@ -69,6 +71,22 @@ fn run() -> Result<i32> {
     }
 
     let (ocr, silent) = parse_cli();
+    // 静默 CLI 是短命进程：不占用单实例（无托盘/快捷键冲突，可与常驻实例并存）。
+    // 守卫必须活到 run() 结束（之前写在 if 块里，块一结束互斥体就被释放，双开检测等于没开）。
+    let instance = if silent {
+        None
+    } else {
+        match single_instance::acquire()? {
+            Some(guard) => Some(guard),
+            None => {
+                // 已有实例：通知它弹出窗口后静默退出；通知失败（旧版本实例）才弹提示框
+                if !single_instance::notify_existing() {
+                    show_already_running();
+                }
+                return Ok(0);
+            }
+        }
+    };
     let mut config = Config::load().unwrap_or_else(|err| {
         tracing::warn!("读取配置失败，使用默认值：{err}");
         Config::default()
@@ -80,18 +98,22 @@ fn run() -> Result<i32> {
     {
         tracing::warn!("保存路径缓存失败：{err}");
     }
-    // 静默 CLI 是短命进程：不占用单实例（无托盘/快捷键冲突，可与常驻实例并存）
-    if !silent {
-        let _instance = match single_instance::acquire() {
-            Ok(g) => g,
-            Err(err) => {
-                // 双开时图形提示（而不是只在控制台打印）
-                show_already_running();
-                return Err(err);
-            }
-        };
-    }
     let ctrl: Shared = Arc::new(Controller::new(config, silent, app_icon())?);
+    // 再次启动时唤醒本实例：弹出窗口（GUI 已开则置前）
+    if let Some(guard) = &instance {
+        let c = ctrl.clone();
+        single_instance::spawn_wake_listener(guard, move || {
+            c.request_window();
+            tray_loop::wake();
+        });
+    }
+    if !silent {
+        // 开机自启指向的 exe 变了（程序被移动）时自动改写；调试构建不改，免得污染已安装的路径
+        if !cfg!(debug_assertions) {
+            autostart::refresh();
+        }
+        clipboard_watch::sync(&ctrl);
+    }
     // 启动时后台检查更新（仅在配置了更新源且开启自动检查时）。
     // 注意：先读配置并释放锁再触发——check_update 内部会再次读配置，持锁调用会死锁。
     let should_check = {
@@ -137,7 +159,9 @@ fn run() -> Result<i32> {
     }
 
     // 调试：FEATHEROCR_SHOW_ON_START=1 启动即弹窗（正常启动隐藏在托盘）
-    let mut show_now = std::env::var_os("FEATHEROCR_SHOW_ON_START").is_some();
+    // 首次使用（未完成引导）直接弹出引导页，而不是静默蹲在托盘；之后正常驻留托盘。
+    let mut show_now = std::env::var_os("FEATHEROCR_SHOW_ON_START").is_some()
+        || (!silent && !ocr && !ctrl.config.lock().unwrap().onboarded);
     if silent {
         show_now = false;
     }
@@ -193,13 +217,20 @@ fn run_gui_session(ctrl: &Shared) -> Result<()> {
         options,
         Box::new(move |cc| {
             fonts::install(&cc.egui_ctx);
-            apply_visuals(&cc.egui_ctx);
+            let theme = ctrl.config.lock().unwrap().theme.clone();
+            apply_visuals(&cc.egui_ctx, &theme);
             // 调试自检：窗口打开 1.5 s 后自动关闭（配合 FEATHEROCR_BENCH_ONCE）
             let auto_close_at = std::env::var_os("FEATHEROCR_BENCH_ONCE")
                 .is_some()
                 .then(|| Instant::now() + Duration::from_millis(1500));
-            Ok(Box::new(FeatherApp { ctrl, auto_close_at, onboard_step: 0 })
-                as Box<dyn eframe::App>)
+            Ok(Box::new(FeatherApp {
+                ctrl,
+                auto_close_at,
+                onboard_step: 0,
+                hotkey_dirty: false,
+                update_url_dirty: false,
+                autostart: autostart::is_enabled(),
+            }) as Box<dyn eframe::App>)
         }),
     )
     .map_err(|err| anyhow::anyhow!("界面运行失败：{err}"))
@@ -211,6 +242,12 @@ struct FeatherApp {
     auto_close_at: Option<Instant>,
     /// 引导当前步骤（0..3）。
     onboard_step: usize,
+    /// 快捷键输入框内容已变、尚未落盘（失焦/回车时再写盘）。
+    hotkey_dirty: bool,
+    /// 更新源输入框内容已变、尚未落盘（停止编辑后再写盘）。
+    update_url_dirty: bool,
+    /// 开机自启当前状态（会话开始时读注册表，切换时同步）。
+    autostart: bool,
 }
 
 impl FeatherApp {
@@ -218,23 +255,34 @@ impl FeatherApp {
         // ---- 错误指引（模型/dll 缺失等）：暗红卡片 ----
         if let Some(hint) = self.ctrl.error_hint.lock().unwrap().clone() {
             egui::Frame::group(ui.style())
-                .fill(egui::Color32::from_rgb(253, 239, 237))
-                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(236, 174, 166)))
+                .fill(themed(
+                    ui,
+                    egui::Color32::from_rgb(253, 239, 237),
+                    egui::Color32::from_rgb(58, 34, 33),
+                ))
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    themed(
+                        ui,
+                        egui::Color32::from_rgb(236, 174, 166),
+                        egui::Color32::from_rgb(120, 60, 56),
+                    ),
+                ))
                 .corner_radius(egui::CornerRadius::same(10))
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.label(
-                        egui::RichText::new("⚠ 无法识别")
-                            .font(bold(14.0))
-                            .color(egui::Color32::from_rgb(196, 56, 44)),
-                    );
+                    ui.label(egui::RichText::new("⚠ 无法识别").font(bold(14.0)).color(themed(
+                        ui,
+                        egui::Color32::from_rgb(196, 56, 44),
+                        egui::Color32::from_rgb(255, 128, 116),
+                    )));
                     ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(&hint)
-                            .size(13.0)
-                            .color(egui::Color32::from_rgb(128, 60, 54)),
-                    );
+                    ui.label(egui::RichText::new(&hint).size(13.0).color(themed(
+                        ui,
+                        egui::Color32::from_rgb(128, 60, 54),
+                        egui::Color32::from_rgb(232, 176, 168),
+                    )));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.button("打开日志目录").clicked() {
@@ -424,7 +472,7 @@ impl FeatherApp {
             });
     }
 
-    fn ui_settings(&self, ui: &mut egui::Ui) {
+    fn ui_settings(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 12.0;
 
@@ -438,6 +486,8 @@ impl FeatherApp {
 
             // ---- 全局快捷键 ----
             let mut hotkey = cfg.hotkey.clone();
+            // 快捷键只在输入框失焦/回车或点「恢复默认」时落盘，不再每敲一个字符写一次磁盘。
+            let mut hotkey_commit = false;
             egui::Frame::group(ui.style())
                 .corner_radius(egui::CornerRadius::same(10))
                 .inner_margin(egui::Margin::same(16))
@@ -446,9 +496,15 @@ impl FeatherApp {
                     ui.label(egui::RichText::new("全局快捷键").font(bold(14.0)));
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut hotkey).desired_width(200.0));
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut hotkey).desired_width(200.0))
+                            .lost_focus()
+                        {
+                            hotkey_commit = true;
+                        }
                         if ui.button("恢复默认").clicked() {
                             hotkey = Config::default().hotkey;
+                            hotkey_commit = true;
                         }
                     });
                     ui.label(
@@ -460,7 +516,12 @@ impl FeatherApp {
                     );
                 });
             if hotkey != cfg.hotkey {
+                // 内存里的值实时跟随输入（否则输入框每帧会被还原），落盘等到提交时。
                 cfg.hotkey = hotkey;
+                self.hotkey_dirty = true;
+            }
+            if hotkey_commit && self.hotkey_dirty {
+                self.hotkey_dirty = false;
                 changed = true;
             }
 
@@ -534,6 +595,52 @@ impl FeatherApp {
                     );
                 });
 
+            // ---- 外观与系统 ----
+            let mut clip_changed = false;
+            let mut autostart_toggle: Option<bool> = None;
+            egui::Frame::group(ui.style())
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(16))
+                .show(ui, |ui| {
+                    card(ui);
+                    ui.label(egui::RichText::new("外观与系统").font(bold(14.0)));
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.label("主题");
+                        let mut theme_changed = false;
+                        for (value, label) in
+                            [("auto", "跟随系统"), ("light", "浅色"), ("dark", "深色")]
+                        {
+                            theme_changed |= ui
+                                .selectable_value(&mut cfg.theme, value.to_string(), label)
+                                .changed();
+                        }
+                        if theme_changed {
+                            ui.ctx().set_theme(theme_pref(&cfg.theme));
+                            changed = true;
+                        }
+                    });
+                    let mut autostart = self.autostart;
+                    if ui.checkbox(&mut autostart, "开机自启动（登录后常驻托盘）").changed() {
+                        autostart_toggle = Some(autostart);
+                    }
+                    let mut clip = cfg.clipboard_ocr;
+                    if ui.checkbox(&mut clip, "自动识别剪贴板里的图片").changed() {
+                        cfg.clipboard_ocr = clip;
+                        clip_changed = true;
+                        changed = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(
+                            "开机自启写入当前用户的启动项（不需要管理员权限），可随时在这里或任务管理器关闭。\
+                             剪贴板识别：别处「复制图片」后自动出字，约每 0.8 秒检查一次剪贴板变化，\
+                             默认关闭；立即生效。",
+                        )
+                        .weak()
+                        .small(),
+                    );
+                });
+
             // ---- 推理设备 ----
             let prev_provider = cfg.provider.clone();
             egui::Frame::group(ui.style())
@@ -588,7 +695,19 @@ impl FeatherApp {
                     *self.ctrl.status.lock().unwrap() = format!("保存配置失败：{err}");
                 } else {
                     *self.ctrl.status.lock().unwrap() =
-                        "已保存（快捷键/设备/空格后处理重启生效）".into();
+                        "已保存（快捷键/设备/空格后处理/空闲卸载 重启生效）".into();
+                }
+            }
+
+            if clip_changed {
+                clipboard_watch::sync(&self.ctrl);
+            }
+            if let Some(on) = autostart_toggle {
+                match autostart::set_enabled(on) {
+                    Ok(()) => self.autostart = on,
+                    Err(err) => {
+                        *self.ctrl.status.lock().unwrap() = format!("设置开机自启失败：{err:#}");
+                    }
                 }
             }
 
@@ -686,10 +805,19 @@ impl FeatherApp {
                 });
             {
                 let mut cfg = self.ctrl.config.lock().unwrap();
-                if update_url != cfg.update_url || auto_check != cfg.auto_check_update {
+                // 更新源输入框：内存实时跟随，停止编辑（失焦/回车）后才落盘一次；
+                // 复选框变化立即落盘。注意这里已持有 config 锁，必须用 cfg.save()，
+                // 不能再调 save_config()（会对同一把 std Mutex 二次加锁而死锁）。
+                let auto_changed = auto_check != cfg.auto_check_update;
+                if update_url != cfg.update_url {
                     cfg.update_url = update_url;
-                    cfg.auto_check_update = auto_check;
-                    let _ = self.ctrl.save_config();
+                    self.update_url_dirty = true;
+                }
+                cfg.auto_check_update = auto_check;
+                let editing = ui.ctx().egui_wants_keyboard_input();
+                if auto_changed || (self.update_url_dirty && !editing) {
+                    self.update_url_dirty = false;
+                    let _ = cfg.save();
                 }
             }
         });
@@ -702,8 +830,12 @@ impl eframe::App for FeatherApp {
         self.ctrl.drain_worker();
         self.ctrl.drain_ctrl();
         self.ctrl.poll_menus();
-        // 窗口已打开：清除陈旧的弹窗请求（避免关窗后立刻又弹）
-        let _ = self.ctrl.take_window_request();
+        // 窗口已打开时收到弹窗请求（识别完成 / 再次启动程序唤醒）：还原并置前，
+        // 同时清掉请求（避免关窗后立刻又弹）
+        if self.ctrl.take_window_request() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         // GUI 阶段托盘菜单点"退出"：随窗口一起结束
         if self.ctrl.take_quit() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -811,8 +943,22 @@ fn bold(size: f32) -> egui::FontId {
     egui::FontId::new(size, egui::FontFamily::Name("featherocr-cjk-bold".into()))
 }
 
-/// 浅色主题微调：白底、浅灰层级、细边框、统一圆角、蓝色主按钮。
-fn apply_visuals(ctx: &egui::Context) {
+/// 配置里的主题名 → egui 主题偏好（未知值按「跟随系统」）。
+fn theme_pref(name: &str) -> egui::ThemePreference {
+    match name {
+        "light" => egui::ThemePreference::Light,
+        "dark" => egui::ThemePreference::Dark,
+        _ => egui::ThemePreference::System,
+    }
+}
+
+/// 按当前是否深色主题在两种颜色里选一个（硬编码语义色用）。
+fn themed(ui: &egui::Ui, light: egui::Color32, dark: egui::Color32) -> egui::Color32 {
+    if ui.visuals().dark_mode { dark } else { light }
+}
+
+/// 主题微调：浅色（白底、浅灰层级）与深色两套都在这里设好，再按配置选择生效的一套。
+fn apply_visuals(ctx: &egui::Context, theme: &str) {
     let mut v = egui::Visuals::light();
     // 面板 / 分组 / 输入框三层底色，层次分明（极浅 → 浅 → 白）
     v.panel_fill = egui::Color32::from_rgb(244, 246, 248);
@@ -842,19 +988,53 @@ fn apply_visuals(ctx: &egui::Context) {
     v.widgets.hovered.fg_stroke.color = egui::Color32::from_rgb(16, 20, 26);
     v.widgets.active.fg_stroke.color = egui::Color32::from_rgb(10, 14, 20);
     v.widgets.noninteractive.fg_stroke.color = egui::Color32::from_rgb(88, 94, 104);
-    ctx.set_theme(egui::ThemePreference::Light);
-    ctx.set_visuals(v);
-    // 间距与控件尺寸（0.37 起样式按主题作用域）
-    ctx.style_mut_of(egui::Theme::Light, |s| {
-        s.spacing.item_spacing = egui::vec2(10.0, 10.0);
-        s.spacing.button_padding = egui::vec2(14.0, 7.0);
-        s.spacing.interact_size = egui::vec2(8.0, 28.0);
-    });
+    ctx.set_visuals_of(egui::Theme::Light, v);
+    ctx.set_visuals_of(egui::Theme::Dark, dark_visuals());
+    ctx.set_theme(theme_pref(theme));
+    // 间距与控件尺寸（0.37 起样式按主题作用域，两套主题都要设）
+    for t in [egui::Theme::Light, egui::Theme::Dark] {
+        ctx.style_mut_of(t, |s| {
+            s.spacing.item_spacing = egui::vec2(10.0, 10.0);
+            s.spacing.button_padding = egui::vec2(14.0, 7.0);
+            s.spacing.interact_size = egui::vec2(8.0, 28.0);
+        });
+    }
+}
+
+/// 深色主题：与浅色同一套层级（面板 → 分组 → 输入框由浅到深）、圆角与强调色。
+fn dark_visuals() -> egui::Visuals {
+    let rgb = egui::Color32::from_rgb;
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = rgb(24, 26, 30);
+    v.faint_bg_color = rgb(34, 37, 43);
+    v.extreme_bg_color = rgb(16, 18, 21);
+    v.hyperlink_color = ACCENT;
+    v.selection.bg_fill = egui::Color32::from_rgba_unmultiplied(84, 160, 255, 90);
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, rgb(52, 57, 66));
+    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, rgb(66, 72, 82));
+    let round = egui::CornerRadius::same(8);
+    v.widgets.noninteractive.corner_radius = round;
+    v.widgets.inactive.corner_radius = round;
+    v.widgets.hovered.corner_radius = round;
+    v.widgets.active.corner_radius = round;
+    v.widgets.open.corner_radius = round;
+    v.window_corner_radius = egui::CornerRadius::same(12);
+    v.menu_corner_radius = egui::CornerRadius::same(10);
+    v.widgets.inactive.weak_bg_fill = rgb(40, 44, 51);
+    v.widgets.hovered.weak_bg_fill = rgb(52, 64, 84);
+    v.widgets.active.weak_bg_fill = rgb(46, 60, 86);
+    v.widgets.inactive.fg_stroke.color = rgb(214, 218, 224);
+    v.widgets.hovered.fg_stroke.color = rgb(240, 243, 247);
+    v.widgets.active.fg_stroke.color = rgb(255, 255, 255);
+    v.widgets.noninteractive.fg_stroke.color = rgb(160, 166, 176);
+    v
 }
 
 /// 分段页签里的一枚胶囊：选中的用强调色填充，未选中的透明融入容器。
 fn tab(ui: &mut egui::Ui, text: &str, active: bool) -> bool {
-    let color = if active { egui::Color32::WHITE } else { egui::Color32::from_rgb(84, 90, 100) };
+    let inactive =
+        themed(ui, egui::Color32::from_rgb(84, 90, 100), egui::Color32::from_rgb(170, 176, 186));
+    let color = if active { egui::Color32::WHITE } else { inactive };
     let mut text = egui::RichText::new(text).color(color).size(13.5);
     if active {
         text = text.font(bold(13.5));

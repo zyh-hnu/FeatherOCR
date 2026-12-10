@@ -193,6 +193,18 @@ impl Controller {
         Ok(ctrl)
     }
 
+    /// 把一帧现成的图像（如剪贴板图片）直接送去识别，不经过选区。
+    pub fn submit_frame(&self, frame: Frame, trigger: Trigger) {
+        *self.error_hint.lock().unwrap() = None;
+        *self.status.lock().unwrap() = "识别中…".into();
+        let item = WorkItem { frame, hotkey_at: Instant::now(), capture_ms: 0.0, trigger };
+        if self.tx_work.send(item).is_err() {
+            *self.status.lock().unwrap() = "识别线程已退出".into();
+            self.request_window();
+        }
+        crate::tray_loop::wake();
+    }
+
     /// 调试自检：延迟后自动抓一块屏并送识别（结果会触发弹窗流程）。
     pub fn bench_grab(&self, delay: Duration) {
         let tx_work = self.tx_work.clone();
@@ -275,8 +287,25 @@ impl Controller {
                     .is_err()
                 {
                     *self.status.lock().unwrap() = "识别线程已退出".into();
+                    // 不会再有 worker 事件：静默 CLI 直接失败退出，其余情况弹窗展示状态
+                    if self.silent {
+                        eprintln!("FeatherOCR：识别线程已退出");
+                        self.set_exit_code(1);
+                        self.set_quit();
+                    } else {
+                        self.request_window();
+                    }
+                    return;
                 }
-                self.request_window();
+                // 静默场景（--silent，或开启「小选区静默复制」且自动复制开启）不能在此弹窗：
+                // 是否静默取决于识别结果的字数，由 handle_worker 在判定 silence == false 后再弹窗。
+                let defer_window = self.silent || {
+                    let cfg = self.config.lock().unwrap();
+                    cfg.silent_small && cfg.auto_copy
+                };
+                if !defer_window {
+                    self.request_window();
+                }
             }
             None => {
                 // 静默 CLI：用户取消选区 = 退出（退出码 2），不弹窗
@@ -307,6 +336,11 @@ impl Controller {
         match event {
             WorkerEvent::Recognized { result, end_to_end_ms, meta } => {
                 tracing::info!("识别结束：{end_to_end_ms:.0} ms，ok={}", result.is_ok());
+                // 引导期间（含首启先按快捷键截图）一旦有识别结果，视为已完成引导并切到结果页，
+                // 否则弹出的仍是引导页，用户看不到识别结果。
+                if matches!(*self.view.lock().unwrap(), View::Onboarding) {
+                    self.finish_onboarding();
+                }
                 if std::env::var_os("FEATHEROCR_BENCH_ONCE").is_some() {
                     let (ws, pv) = crate::memory_pair();
                     eprintln!(
@@ -578,6 +612,12 @@ impl Controller {
     /// （重建）创建托盘图标与菜单，替换旧托盘。最近截图子菜单含当前条目。
     /// `tray` 为托盘句柄槽位（由 main 持有；TrayIcon 含 Rc，不能放进 Controller）。
     pub fn build_tray(&self, tray: &Mutex<Option<TrayIcon>>) -> anyhow::Result<()> {
+        // 托盘已存在：只原地替换菜单，不销毁重建图标——重建会让 Windows 11 托盘图标
+        // 短暂消失、溢出区位置被重置。
+        if let Some(existing) = tray.lock().unwrap().as_ref() {
+            existing.set_menu(Some(Box::new(self.build_menu()?)));
+            return Ok(());
+        }
         let data = self.icon_data.clone();
         let icon =
             Icon::from_rgba(data.rgba, data.width, data.height).context("创建托盘图标失败")?;
@@ -783,26 +823,32 @@ impl Controller {
                     .parent()
                     .map(|p| p.to_path_buf())
                     .unwrap_or_else(|| PathBuf::from("."));
-                update::write_apply_bat(&root, &exe_dir)?;
+                update::write_apply_bat(&root, &exe_dir, std::process::id())?;
                 Ok(())
             })();
             match res {
                 Ok(()) => {
                     *this.update_state.lock().unwrap() =
                         UpdateState::ReadyToRestart { version: info.version.clone() };
-                    // 触发替换脚本并退出当前进程（脚本等待 2s 后强制结束再覆盖重启）。
-                    if let Ok(root) = update::update_root() {
-                        let bat = root.join("apply-update.bat");
-                        if bat.is_file() {
-                            let _ = std::process::Command::new("cmd")
-                                .args(["/c", "start", "", "/b", bat.to_str().unwrap_or_default()])
-                                .spawn();
-                            std::thread::sleep(Duration::from_millis(300));
-                            std::process::exit(0);
+                    // 触发替换脚本并退出当前进程：脚本按本进程 PID 轮询等待退出，
+                    // 超时才强杀，再覆盖并重启。脚本没能启动时不退出，把错误展示给用户。
+                    match update::update_root().map(|r| r.join("apply-update.bat")) {
+                        Ok(bat) if bat.is_file() => match update::launch_apply_bat(&bat) {
+                            Ok(()) => {
+                                std::thread::sleep(Duration::from_millis(300));
+                                std::process::exit(0);
+                            }
+                            Err(e) => {
+                                tracing::warn!("启动更新脚本失败：{e:#}");
+                                *this.update_state.lock().unwrap() =
+                                    UpdateState::Error(format!("启动更新脚本失败：{e:#}"));
+                            }
+                        },
+                        _ => {
+                            *this.update_state.lock().unwrap() =
+                                UpdateState::Error("无法定位更新脚本".into());
                         }
                     }
-                    *this.update_state.lock().unwrap() =
-                        UpdateState::Error("无法定位更新脚本".into());
                 }
                 Err(e) => {
                     tracing::warn!("应用更新失败：{e:#}");

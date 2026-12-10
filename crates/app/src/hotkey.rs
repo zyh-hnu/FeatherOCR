@@ -15,7 +15,9 @@ use std::time::Duration;
 use anyhow::Result;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager};
-use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, MSG, TranslateMessage};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, MSG, TranslateMessage,
+};
 
 /// 启动快捷键线程。返回 `Some(实际注册成功的快捷键字符串)`；
 /// `None` 表示初始化失败或所有候选快捷键都被占用（此时只能用托盘菜单截图）。

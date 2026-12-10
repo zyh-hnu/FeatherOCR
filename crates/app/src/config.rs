@@ -44,6 +44,10 @@ pub struct Config {
     pub auto_check_update: bool,
     /// 是否已完成首次使用引导（false 时启动显示 3 步引导）。
     pub onboarded: bool,
+    /// 界面主题："auto"（跟随系统）/ "light" / "dark"。
+    pub theme: String,
+    /// 自动识别剪贴板里新出现的图片（轮询剪贴板序号，默认关闭）。
+    pub clipboard_ocr: bool,
 }
 
 impl Default for Config {
@@ -65,6 +69,8 @@ impl Default for Config {
             update_url: String::new(),
             auto_check_update: false,
             onboarded: false,
+            theme: "auto".into(),
+            clipboard_ocr: false,
         }
     }
 }
@@ -116,6 +122,8 @@ mod tests {
         assert!(c.usage_log, "使用埋点默认开启（只记指标，不记内容）");
         assert!(c.update_url.is_empty(), "更新源默认空 = 禁用");
         assert!(!c.auto_check_update, "自动检查默认关闭");
+        assert_eq!(c.theme, "auto", "主题默认跟随系统");
+        assert!(!c.clipboard_ocr, "剪贴板监视默认关闭（避免意外轮询）");
     }
 
     #[test]
@@ -125,5 +133,14 @@ mod tests {
         let back: Config = serde_json::from_str(&json).unwrap();
         assert_eq!(back.hotkey, "Ctrl+Shift+X");
         assert!(!back.auto_copy);
+    }
+
+    #[test]
+    fn old_config_without_new_fields_loads() {
+        // 旧版 config.json 没有 theme / clipboard_ocr，应回落默认值而不是报错
+        let back: Config = serde_json::from_str(r#"{"hotkey":"Ctrl+Alt+A"}"#).unwrap();
+        assert_eq!(back.hotkey, "Ctrl+Alt+A");
+        assert_eq!(back.theme, "auto");
+        assert!(!back.clipboard_ocr);
     }
 }

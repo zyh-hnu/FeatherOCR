@@ -20,6 +20,8 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
@@ -90,16 +92,37 @@ fn is_http(base: &str) -> bool {
     b.starts_with("http://") || b.starts_with("https://")
 }
 
+/// `latest.json` 大小上限（1 MiB），防止异常源把内存撑爆。
+const MAX_MANIFEST_BYTES: u64 = 1 << 20;
+/// 发行 zip 大小上限（1 GiB）。
+const MAX_ZIP_BYTES: u64 = 1 << 30;
+
+/// HTTP(S) GET，返回响应体。https 使用系统 TLS（SChannel），信任 Windows 证书库。
+/// `what` 仅用于错误信息（如「HTTP 请求」「下载」）。
+fn http_get(url: &str, timeout: Duration, max_bytes: u64, what: &str) -> Result<Vec<u8>> {
+    let tls = native_tls::TlsConnector::new().context("初始化系统 TLS 失败")?;
+    let agent = ureq::AgentBuilder::new().tls_connector(Arc::new(tls)).timeout(timeout).build();
+    let resp = agent.get(url).call().map_err(|e| anyhow!("{what}失败：{e}"))?;
+    let mut buf = Vec::new();
+    resp.into_reader()
+        .take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("读取{what}内容失败"))?;
+    if buf.len() as u64 > max_bytes {
+        bail!("{what}内容超过大小上限（{max_bytes} 字节）");
+    }
+    Ok(buf)
+}
+
 /// 读取基础目录下的 `latest.json`。
 fn fetch_manifest(base: &str) -> Result<LatestInfo> {
     let data = if is_http(base) {
-        let resp = ureq::get(&format!("{}/latest.json", base.trim_end_matches('/')))
-            .timeout(std::time::Duration::from_secs(8))
-            .call()
-            .map_err(|e| anyhow!("HTTP 请求失败：{e}"))?;
-        let mut buf = Vec::new();
-        resp.into_reader().read_to_end(&mut buf).context("读取响应失败")?;
-        buf
+        http_get(
+            &format!("{}/latest.json", base.trim_end_matches('/')),
+            Duration::from_secs(8),
+            MAX_MANIFEST_BYTES,
+            "HTTP 请求",
+        )?
     } else {
         fs::read(Path::new(base).join("latest.json")).with_context(|| {
             format!("读取 {} 失败", Path::new(base).join("latest.json").display())
@@ -124,13 +147,12 @@ pub fn check_latest(base: &str) -> CheckOutcome {
 /// 下载 zip 并校验 SHA256，返回字节。
 pub fn download_zip(base: &str, info: &LatestInfo) -> Result<Vec<u8>> {
     let data = if is_http(base) {
-        let resp = ureq::get(&format!("{}/{}", base.trim_end_matches('/'), info.zip))
-            .timeout(std::time::Duration::from_secs(60))
-            .call()
-            .map_err(|e| anyhow!("下载失败：{e}"))?;
-        let mut buf = Vec::new();
-        resp.into_reader().read_to_end(&mut buf).context("读取下载内容失败")?;
-        buf
+        http_get(
+            &format!("{}/{}", base.trim_end_matches('/'), info.zip),
+            Duration::from_secs(60),
+            MAX_ZIP_BYTES,
+            "下载",
+        )?
     } else {
         fs::read(Path::new(base).join(&info.zip))
             .with_context(|| format!("读取 {} 失败", Path::new(base).join(&info.zip).display()))?
@@ -206,24 +228,83 @@ pub fn unzip_to_stage(zip_bytes: &[u8], root: &Path) -> Result<PathBuf> {
     Ok(stage)
 }
 
+/// apply-update.bat 模板（`@TARGET@` / `@PID@` 由 [`write_apply_bat`] 替换）。
+///
+/// 设计要点：
+/// - 第二行 `chcp 65001`：文件以无 BOM 的 UTF-8 写出，安装路径含中文也能被 cmd 正确解析；
+/// - 不用 `timeout`（无控制台句柄时会直接返回，等于没等）；改为 `ping` 定时 + 按 PID 轮询，
+///   旧进程自己退出最好，超过约 15 s 才 `taskkill /pid` 强杀；
+/// - `xcopy` 失败（文件仍被占用）最多重试 5 次，只有复制成功才删除 stage，失败写 apply-update.log；
+/// - 全程只用 goto、不用括号块，避免路径里的 `)` 破坏解析。
+const APPLY_BAT_TEMPLATE: &str = r#"@echo off
+chcp 65001 >nul
+set "TARGET=@TARGET@"
+set "PID=@PID@"
+set /a N=0
+:wait
+tasklist /fi "PID eq %PID%" /nh 2>nul | find "%PID%" >nul
+if errorlevel 1 goto copy
+set /a N+=1
+if %N% geq 15 goto force
+ping -n 2 127.0.0.1 >nul
+goto wait
+:force
+taskkill /pid %PID% /f >nul 2>&1
+ping -n 3 127.0.0.1 >nul
+:copy
+set /a C=0
+:docopy
+xcopy /y /e /q "%~dp0stage" "%TARGET%" >nul 2>&1
+if not errorlevel 1 goto ok
+set /a C+=1
+if %C% geq 5 goto fail
+ping -n 3 127.0.0.1 >nul
+goto docopy
+:ok
+rd /s /q "%~dp0stage" >nul 2>&1
+goto launch
+:fail
+echo %date% %time% xcopy failed, stage kept >> "%~dp0apply-update.log"
+:launch
+start "" "%TARGET%\featherocr-app.exe"
+del "%~f0" >nul 2>&1
+"#;
+
+/// bat 里 `%` 会被当作变量展开，写进脚本前须转义成 `%%`。
+fn bat_escape(s: &str) -> String {
+    s.replace('%', "%%")
+}
+
 /// 生成 apply-update.bat（等旧进程退出→覆盖 exe 目录→重启）。
 ///
-/// `exe_dir` 是当前运行 exe 所在目录；新版内容位于 `root/stage`（相对路径）。
-pub fn write_apply_bat(root: &Path, exe_dir: &Path) -> Result<PathBuf> {
+/// `exe_dir` 是当前运行 exe 所在目录；新版内容位于 `root/stage`；`pid` 是要等待退出的当前进程。
+/// 文件为 UTF-8（无 BOM）+ CRLF，配合脚本里的 `chcp 65001`。
+pub fn write_apply_bat(root: &Path, exe_dir: &Path, pid: u32) -> Result<PathBuf> {
     let bat = root.join("apply-update.bat");
-    let exe_dir_str = exe_dir.display();
-    // 注意：bat 内部逐行写，避免注释/编码问题
-    let content = format!(
-        "@echo off\r\n\
-         timeout /t 2 /nobreak >nul 2>&1\r\n\
-         taskkill /im featherocr-app.exe /f >nul 2>&1\r\n\
-         xcopy /y /e /q \"%~dp0stage\" \"{exe_dir_str}\" >nul\r\n\
-         if exist \"%~dp0stage\" rd /s /q \"%~dp0stage\"\r\n\
-         start \"\" \"{exe_dir_str}\\featherocr-app.exe\"\r\n\
-         del \"%~f0\"\r\n"
-    );
+    let content = APPLY_BAT_TEMPLATE
+        .replace("@TARGET@", &bat_escape(&exe_dir.display().to_string()))
+        .replace("@PID@", &pid.to_string())
+        .replace('\n', "\r\n");
     fs::write(&bat, content).with_context(|| format!("写入 {} 失败", bat.display()))?;
     Ok(bat)
+}
+
+/// 启动 apply-update.bat：脱离当前进程、不弹控制台窗口。
+/// 直接执行 .bat（标准库会为其经 cmd 并正确转义参数），不再经 `cmd /c start`。
+pub fn launch_apply_bat(bat: &Path) -> Result<()> {
+    let mut cmd = std::process::Command::new(bat);
+    if let Some(dir) = bat.parent() {
+        cmd.current_dir(dir);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    cmd.spawn().with_context(|| format!("启动 {} 失败", bat.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -364,11 +445,32 @@ mod tests {
     fn write_bat_contains_expected() {
         let tmp = TempDir::new("bat");
         fs::create_dir_all(tmp.path("stage")).unwrap();
-        let bat = write_apply_bat(&tmp.0, &PathBuf::from("C:\\App\\FeatherOCR")).unwrap();
-        let text = fs::read_to_string(&bat).unwrap();
-        assert!(text.contains("taskkill /im featherocr-app.exe"));
-        assert!(text.contains("C:\\App\\FeatherOCR"));
-        assert!(text.contains("start \"\" \"C:\\App\\FeatherOCR\\featherocr-app.exe\""));
+        let bat = write_apply_bat(&tmp.0, &PathBuf::from("C:\\App\\Fe 中文%x%"), 4242).unwrap();
+        let bytes = fs::read(&bat).unwrap();
+        assert!(bytes.starts_with(b"@echo off\r\nchcp 65001"), "无 BOM，首行即 @echo off");
+        let text = String::from_utf8(bytes).expect("bat 应为合法 UTF-8");
+        // 中文原样保留，% 被转义
+        assert!(text.contains("set \"TARGET=C:\\App\\Fe 中文%%x%%\""));
+        assert!(text.contains("set \"PID=4242\""));
+        assert!(text.contains("taskkill /pid %PID% /f"));
+        assert!(text.contains("start \"\" \"%TARGET%\\featherocr-app.exe\""));
+        // 不再依赖 timeout（无控制台时会跳过等待）
+        assert!(!text.contains("timeout"));
+        // 全部是 CRLF，没有裸 LF
+        assert!(!text.replace("\r\n", "").contains('\n'));
+    }
+
+    #[test]
+    fn bat_escape_doubles_percent() {
+        assert_eq!(bat_escape("C:\\a%b%"), "C:\\a%%b%%");
+        assert_eq!(bat_escape("plain"), "plain");
+    }
+
+    #[test]
+    fn system_tls_connector_available() {
+        // https 更新源依赖系统 TLS；至少保证连接器能初始化（不触网）。
+        assert!(native_tls::TlsConnector::new().is_ok());
+        assert!(is_http("HTTPS://example.com/x"));
     }
 
     // ---- helpers ----

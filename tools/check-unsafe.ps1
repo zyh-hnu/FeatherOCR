@@ -40,6 +40,7 @@ $unsafeWhitelist = @(
     'crates/app/src/tray_loop.rs',       # 托盘消息泵
     'crates/app/src/single_instance.rs', # 命名互斥体单实例
     'crates/app/src/hotkey.rs',          # 快捷键消息循环
+    'crates/app/src/clipboard_watch.rs', # 剪贴板序号查询（GetClipboardSequenceNumber）
     'crates/app/src/fonts.rs',           # 字体只读 mmap
     'crates/bench/src/main.rs'           # 进程内存计数
 )

@@ -35,6 +35,8 @@ pub enum Trigger {
     Bench,
     /// 命令行唤起（--ocr / --ocr --silent）。
     Cli,
+    /// 剪贴板里出现新图片（设置里开启「自动识别剪贴板图片」）。
+    Clipboard,
 }
 
 impl Trigger {
@@ -47,6 +49,7 @@ impl Trigger {
             Self::ResultWindow => "result_window",
             Self::Bench => "bench",
             Self::Cli => "cli",
+            Self::Clipboard => "clipboard",
         }
     }
 }

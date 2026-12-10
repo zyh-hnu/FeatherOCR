@@ -20,16 +20,21 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["fmt", "ansi", "env-filter", "registry"] }
-# 更新机制：HTTP 检查/下载（内网 http 够用；https 需启用 tls 特性）、SHA256 校验、ZIP 解压
-ureq = { version = "2", default-features = false }
+# 更新机制：HTTP(S) 检查/下载、SHA256 校验、ZIP 解压。
+# https 走系统 TLS（Windows SChannel）：不额外打包 rustls，且信任系统证书库（内网自签 CA 可用）。
+ureq = { version = "2", default-features = false, features = ["native-tls"] }
+native-tls = "0.2"
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# 开机自启：读写 HKCU 的 Run 键（安全 Rust 封装，不引入 unsafe）
+winreg = "0.55"
 
 [target.'cfg(windows)'.dependencies.windows]
 workspace = true
 features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_System_DataExchange",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
