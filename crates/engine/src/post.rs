@@ -39,6 +39,39 @@ pub fn insert_cjk_ascii_spaces(text: &str) -> String {
     out
 }
 
+/// 同一行被拆成多个框时，相邻两段文本之间应补的分隔符。
+///
+/// - 任一侧已有空白、或两侧都是宽字符（汉字/假名/全角标点）：不补；
+/// - 汉字与 ASCII 字母数字相邻：`cjk_spaces` 为真时补一个空格（与行内盘古之白一致）；
+/// - 两侧都是窄字符（英文单词等）：补一个空格。
+pub fn line_joiner(prev: &str, next: &str, cjk_spaces: bool) -> &'static str {
+    let (Some(a), Some(b)) = (prev.chars().last(), next.chars().next()) else {
+        return "";
+    };
+    if a.is_whitespace() || b.is_whitespace() {
+        return "";
+    }
+    let wide = |c: char| c as u32 >= 0x2E80;
+    match (wide(a), wide(b)) {
+        (true, true) => "",
+        (false, false) => " ",
+        (true, false) => {
+            if cjk_spaces && is_cjk(a) && is_ascii_alnum(b) {
+                " "
+            } else {
+                ""
+            }
+        }
+        (false, true) => {
+            if cjk_spaces && is_ascii_alnum(a) && is_cjk(b) {
+                " "
+            } else {
+                ""
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,6 +96,18 @@ mod tests {
         // 百分号、点等符号边界不动
         assert_eq!(insert_cjk_ascii_spaces("识别率98%"), "识别率 98%", "数字算 alnum");
         assert_eq!(insert_cjk_ascii_spaces("91110108MA01ABCD2X"), "91110108MA01ABCD2X");
+    }
+
+    #[test]
+    fn line_joiner_cases() {
+        assert_eq!(line_joiner("你好", "世界", true), "");
+        assert_eq!(line_joiner("hello", "world", true), " ");
+        assert_eq!(line_joiner("工具", "OCR", true), " ");
+        assert_eq!(line_joiner("工具", "OCR", false), "");
+        assert_eq!(line_joiner("OCR", "取字", true), " ");
+        assert_eq!(line_joiner("订单号：", "2026", true), "");
+        assert_eq!(line_joiner("a ", "b", true), "");
+        assert_eq!(line_joiner("", "b", true), "");
     }
 
     #[test]

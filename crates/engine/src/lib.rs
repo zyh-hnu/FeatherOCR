@@ -385,6 +385,8 @@ impl Engine {
         let mut boxes: Vec<TextBox> = Vec::with_capacity(order.len());
         let mut text_out = String::new();
         let mut out_n = 0usize;
+        // 上一个保留的框：与当前框视觉上同一行时拼成一行，而不是分行。
+        let mut prev_rect: Option<geom::RotatedRect> = None;
         for &i in &order {
             let line = &lines[i];
             // 噪声框过滤（探针实测，见 docs/benchmark.md 弱点 1）：
@@ -418,10 +420,17 @@ impl Engine {
                 confidence: line.confidence,
             });
             if out_n > 0 {
-                text_out.push('\n');
+                match prev_rect {
+                    Some(pr) if layout::same_line(pr, rects[i]) => {
+                        let sep = post::line_joiner(&text_out, &line_text, opts.insert_cjk_spaces);
+                        text_out.push_str(sep);
+                    }
+                    _ => text_out.push('\n'),
+                }
             }
             text_out.push_str(&line_text);
             out_n += 1;
+            prev_rect = Some(rects[i]);
         }
         let t5 = Instant::now();
         let ms = det::ms;

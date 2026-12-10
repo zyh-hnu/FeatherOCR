@@ -78,6 +78,41 @@ pub fn reading_order(boxes: &[RotatedRect]) -> Vec<usize> {
     layout_tree(&cuts, &rows)
 }
 
+/// 两个框在阅读顺序中相邻时，是否属于视觉上的同一行（应拼成一行而不是分行）。
+///
+/// 条件（按轴对齐包围盒判断）：`b` 在 `a` 右侧；纵向重叠不少于较矮者高度的 60%；
+/// 两者高度相差不超过 2 倍；水平间距在 `[0, 0.25h]` 内（`h` 为较高者高度，约一个空格以内）。
+/// 只合并「检测器把一整行从中间误切开」的情形：并排的独立控件（菜单项「应用 / 编辑」
+/// 间距约 0.36h、状态栏分段约 1h）、上下堆叠的行（任务栏时间/日期）、多栏都不会被并。
+pub fn same_line(a: RotatedRect, b: RotatedRect) -> bool {
+    let (ax0, ax1, ay0, ay1) = aabb(a);
+    let (bx0, _, by0, by1) = aabb(b);
+    let (ha, hb) = (ay1 - ay0, by1 - by0);
+    let (h_min, h_max) = (ha.min(hb), ha.max(hb));
+    if h_min <= 0.0 || h_max > 2.0 * h_min {
+        return false;
+    }
+    let overlap = ay1.min(by1) - ay0.max(by0);
+    if overlap < 0.6 * h_min || bx0 < ax0 {
+        return false;
+    }
+    let gap = bx0 - ax1;
+    (0.0..=0.25 * h_max).contains(&gap)
+}
+
+/// 旋转矩形的轴对齐包围盒 `(x0, x1, y0, y1)`。
+fn aabb(r: RotatedRect) -> (f32, f32, f32, f32) {
+    let c = rect_corners(r);
+    let (mut x0, mut x1, mut y0, mut y1) = (c[0].x, c[0].x, c[0].y, c[0].y);
+    for p in &c[1..] {
+        x0 = x0.min(p.x);
+        x1 = x1.max(p.x);
+        y0 = y0.min(p.y);
+        y1 = y1.max(p.y);
+    }
+    (x0, x1, y0, y1)
+}
+
 /// 旋转矩形 → 轴对齐包围盒单元，按顶部 y 排序（与 Python 版一致：稳定排序）。
 fn make_units(boxes: &[RotatedRect]) -> Vec<Unit> {
     let mut units: Vec<Unit> = boxes
@@ -352,6 +387,30 @@ mod tests {
 
     fn rect(cx: f32, cy: f32, w: f32, h: f32) -> RotatedRect {
         RotatedRect { center: Point::new(cx, cy), width: w, height: h, angle: 0.0 }
+    }
+
+    #[test]
+    fn same_line_joins_split_boxes_of_one_line() {
+        // 同一行被检测切成左右两段：高度相同、纵向重叠、间距 4px（行高 20 的 0.2 倍）
+        assert!(same_line(rect(50.0, 20.0, 100.0, 20.0), rect(154.0, 20.0, 100.0, 20.0)));
+        // 轻微上下抖动仍算同一行
+        assert!(same_line(rect(50.0, 20.0, 100.0, 20.0), rect(154.0, 23.0, 100.0, 20.0)));
+        // 并排的独立控件（间距 1 倍行高）不并：如状态栏分段
+        assert!(!same_line(rect(50.0, 20.0, 100.0, 20.0), rect(170.0, 20.0, 100.0, 20.0)));
+        // 间距 0.35 倍行高（菜单项「应用 / 编辑」）不并
+        assert!(!same_line(rect(50.0, 20.0, 100.0, 20.0), rect(157.0, 20.0, 100.0, 20.0)));
+    }
+
+    #[test]
+    fn same_line_rejects_stacked_far_and_reversed() {
+        // 上下堆叠（任务栏时间/日期）：纵向不重叠
+        assert!(!same_line(rect(50.0, 20.0, 100.0, 20.0), rect(50.0, 45.0, 100.0, 20.0)));
+        // 间距远大于 1.5 倍行高（多栏）
+        assert!(!same_line(rect(50.0, 20.0, 100.0, 20.0), rect(400.0, 20.0, 100.0, 20.0)));
+        // 后者在前者左侧
+        assert!(!same_line(rect(400.0, 20.0, 100.0, 20.0), rect(50.0, 20.0, 100.0, 20.0)));
+        // 高度差异过大（大标题与小字）
+        assert!(!same_line(rect(50.0, 20.0, 100.0, 40.0), rect(170.0, 20.0, 100.0, 12.0)));
     }
 
     #[test]
