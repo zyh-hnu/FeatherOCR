@@ -24,6 +24,7 @@ mod logging;
 mod single_instance;
 mod state;
 mod telemetry;
+mod toast;
 mod tray_loop;
 mod update;
 mod worker;

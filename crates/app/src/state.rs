@@ -197,6 +197,7 @@ impl Controller {
     pub fn submit_frame(&self, frame: Frame, trigger: Trigger) {
         *self.error_hint.lock().unwrap() = None;
         *self.status.lock().unwrap() = "识别中…".into();
+        self.show_toast("识别中…", 30_000);
         let item = WorkItem { frame, hotkey_at: Instant::now(), capture_ms: 0.0, trigger };
         if self.tx_work.send(item).is_err() {
             *self.status.lock().unwrap() = "识别线程已退出".into();
@@ -279,6 +280,7 @@ impl Controller {
         match frame {
             Some(frame) => {
                 *self.status.lock().unwrap() = "识别中…".into();
+                self.show_toast("识别中…", 30_000);
                 *self.timing_text.lock().unwrap() = format!("选区 {capture_ms:.0} ms");
                 let at = self.hotkey_at.lock().unwrap().take().unwrap_or_else(Instant::now);
                 if self
@@ -371,6 +373,7 @@ impl Controller {
                             (cfg.auto_copy, cfg.silent_small)
                         };
                         let do_copy = self.silent || auto_copy;
+                        let mut copied = false;
                         let silence = self.silent || (silent_small && auto_copy && small);
                         let display = if silence { "silent" } else { "window" };
                         let trimmed = text.trim();
@@ -378,6 +381,7 @@ impl Controller {
                             let copy_status =
                                 match Clipboard::new().and_then(|mut c| c.set_text(text.clone())) {
                                     Ok(()) => {
+                                        copied = true;
                                         if self.silent {
                                             format!("已复制 {chars} 字")
                                         } else {
@@ -401,6 +405,19 @@ impl Controller {
                             } else {
                                 "识别完成".into()
                             };
+                        }
+                        // 完成提示：浮标由「识别中…」改成结果，约 1.8 秒后自动消失
+                        if !matches!(meta.trigger, Trigger::Bench) {
+                            let toast_msg = if trimmed.is_empty() {
+                                "未识别到文字".to_string()
+                            } else if copied {
+                                format!("✓ 已复制 {chars} 字")
+                            } else if do_copy {
+                                "识别完成，复制失败".to_string()
+                            } else {
+                                "✓ 识别完成".to_string()
+                            };
+                            self.show_toast(&toast_msg, 1800);
                         }
                         *self.result.lock().unwrap() = text.clone();
                         *self.error_hint.lock().unwrap() = None;
@@ -451,6 +468,7 @@ impl Controller {
                     Err(err) => {
                         let msg = format!("{err:#}");
                         *self.status.lock().unwrap() = format!("识别失败：{err}");
+                        self.show_toast("识别失败", 2500);
                         self.result.lock().unwrap().clear();
                         *self.error_hint.lock().unwrap() = crate::error_hint(&err);
                         if self.silent {
@@ -698,6 +716,13 @@ impl Controller {
     pub fn flash(&self, msg: &str) {
         *self.flash_tooltip.lock().unwrap() =
             Some((msg.to_string(), Instant::now() + FLASH_DURATION));
+    }
+
+    /// 鼠标旁的识别进度浮标（命令行静默模式不显示）。
+    fn show_toast(&self, msg: &str, ttl_ms: u32) {
+        if !self.silent {
+            crate::toast::show(msg, ttl_ms);
+        }
     }
 
     /// 应用/恢复 tooltip（消息泵每轮调用）：有未过期的气泡 → 应用；
