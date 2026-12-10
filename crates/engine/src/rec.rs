@@ -150,10 +150,12 @@ impl Recognizer {
 
         // 1. 裁剪 + 缩放，按宽度分桶（复用 scratch 缓冲，避免逐行 malloc）
         let mut buckets: Vec<(u32, Vec<usize>)> = Vec::new(); // (桶宽, 行下标)
-        self.scratch.resized.clear();
-        self.scratch
-            .resized
-            .resize(rects.len(), RgbImage { width: 0, height: 0, data: Vec::new() });
+        // 只在行数不足时扩充，保留已有元素的 data 容量；resize_bilinear_into 会完整覆盖目标缓冲，无需清空。
+        if self.scratch.resized.len() < rects.len() {
+            self.scratch
+                .resized
+                .resize_with(rects.len(), || RgbImage { width: 0, height: 0, data: Vec::new() });
+        }
         for (i, rect) in rects.iter().enumerate() {
             let w = rect.width.ceil().clamp(1.0, 8192.0) as u32;
             let h = rect.height.ceil().clamp(1.0, 8192.0) as u32;
