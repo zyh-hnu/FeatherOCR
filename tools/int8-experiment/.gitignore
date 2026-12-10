@@ -1,0 +1,8 @@
+# int8 量化实验的本地产物：体积大或可再生成，不入库（脚本与结论文档入库）
+/.venv/
+__pycache__/
+*.pyc
+*.log
+/_dbg_*.onnx
+/models-int8-dynamic/
+/models-int8-static/
