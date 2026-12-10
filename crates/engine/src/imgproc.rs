@@ -264,9 +264,13 @@ pub fn rotate180(src: &RgbImage) -> RgbImage {
     out
 }
 
-/// 原地旋转 180°：紧致 RGB 行优先布局整体反转即等价于 180° 旋转，零额外分配。
+/// 原地旋转 180°：紧致 RGB 行优先布局整体字节反转后，再把每个像素的 R/B 换回，零额外分配。
 pub fn rotate180_in_place(img: &mut RgbImage) {
+    // 整段字节反转会把每个像素的 [R,G,B] 变成 [B,G,R]，所以反转后要把每个像素的 R/B 换回来。
     img.data.reverse();
+    for i in (0..img.data.len() / 3 * 3).step_by(3) {
+        img.data.swap(i, i + 2);
+    }
 }
 
 #[inline]
@@ -544,6 +548,19 @@ mod tests {
         assert_eq!(px(1, 2, &out)[0], 1);
         assert_eq!(rotate180(&out), img, "旋转两次还原");
         assert_eq!(rotate180(&gray(1, 1, |_, _| 9)).data, vec![9; 3]);
+    }
+
+    #[test]
+    fn rotate180_keeps_channel_order() {
+        // 彩色像素（R、G、B 互不相同）：旋转 180° 后像素顺序反转，但每个像素内部的通道顺序不变。
+        let img =
+            RgbImage { width: 2, height: 2, data: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] };
+        let out = rotate180(&img);
+        assert_eq!(out.data, vec![10, 11, 12, 7, 8, 9, 4, 5, 6, 1, 2, 3]);
+        assert_eq!(rotate180(&out), img, "旋转两次还原");
+        let mut one = RgbImage { width: 1, height: 1, data: vec![10, 20, 30] };
+        rotate180_in_place(&mut one);
+        assert_eq!(one.data, vec![10, 20, 30], "单像素不变");
     }
 
     #[test]

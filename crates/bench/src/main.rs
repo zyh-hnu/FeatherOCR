@@ -218,7 +218,9 @@ fn compare(gt: &[String], text: &str) -> (Option<f64>, Option<usize>) {
     }
     let joined_gt = gt.join("\n");
     let joined_hyp = hyp.join("\n");
-    let cer = char_error_rate(&joined_gt, &joined_hyp).max(1.0);
+    // 行数不一致时用整体文本 CER，上限钳到 1.0（与 model_screenshots.rs 一致）；
+    // 不能用 .max(1.0)，否则字全认对、只是拆行不同也会被强制记成 ≥ 1.0。
+    let cer = char_error_rate(&joined_gt, &joined_hyp).min(1.0);
     (Some(cer), Some(0))
 }
 

@@ -301,7 +301,7 @@ impl Engine {
         self.recognize_bgra_with(width, height, stride, bgra, opts, &mut scratch)
     }
 
-    /// 同 [`recognize_bgra`]，但复用调用方持有的 `scratch` 缓冲
+    /// 同 [`Self::recognize_bgra`]，但复用调用方持有的 `scratch` 缓冲
     /// （容量按历史最大值增长，避免每次识别反复 malloc 整图 RGB / 检测图）。
     pub fn recognize_bgra_with(
         &mut self,
