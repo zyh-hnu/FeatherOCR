@@ -14,11 +14,11 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
     CreateCompatibleDC, CreateDCW, CreatePen, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, EndPaint, GetDIBits, GetStockObject, HBITMAP, HBRUSH, HDC, HGDIOBJ,
+    DeleteObject, EndPaint, GetDIBits, GetStockObject, HBITMAP, HBRUSH, HDC, HGDIOBJ, HPEN,
     InvalidateRect, NULL_BRUSH, PAINTSTRUCT, PATCOPY, PatBlt, Rectangle, SRCAND, SRCCOPY,
     ScreenToClient, SelectObject,
 };
@@ -43,6 +43,7 @@ struct Overlay {
     hwnd: HWND,
     /// 冻结画面所在的内存 DC（同时被 WM_PAINT 和取图使用；冻结位图选入其中）。
     mem_dc: HDC,
+    /// 预合成的压暗整屏（冻结画面 × 深灰遮罩，初始化时一次性生成；每帧只作打底）。
     dim_dc: HDC,
     /// 全帧合成缓冲（双缓冲防闪）：每帧先在缓冲里画完，再一次上屏。
     buf_dc: HDC,
@@ -53,6 +54,14 @@ struct Overlay {
     current: (i32, i32),
     done: bool,
     cancelled: bool,
+    /// 缓存的边框画笔（选区期间复用，不再每帧创建/销毁）。
+    pen: HPEN,
+    /// 缓存的四角手柄画刷。
+    handle_brush: HBRUSH,
+    /// 空画刷（系统库存对象，无需释放）。
+    null_brush: HGDIOBJ,
+    /// 上一帧实际绘制的选区（归一化客户区矩形），用来计算脏矩形。
+    last_rect: Option<Rc>,
 }
 
 thread_local! {
@@ -92,18 +101,97 @@ fn normalized(start: (i32, i32), current: (i32, i32)) -> (i32, i32, i32, i32) {
     (start.0.min(current.0), start.1.min(current.1), start.0.max(current.0), start.1.max(current.1))
 }
 
+/// 四角手柄半边长（手柄为 8×8）。
+const HANDLE_HALF: i32 = 4;
+/// 边框画笔宽度。
+const PEN_WIDTH: i32 = 2;
+/// 脏矩形外扩余量：手柄半边长 + 画笔宽度 + 2px 抗锯齿/取整余量，由常量推导，
+/// 改手柄或画笔尺寸时自动跟随，避免拖拽留下残影。
+const DIRTY_MARGIN: i32 = HANDLE_HALF + PEN_WIDTH + 2;
+const _: () = assert!(DIRTY_MARGIN > HANDLE_HALF + PEN_WIDTH / 2);
+
+/// 归一化矩形 `(left, top, right, bottom)`。
+type Rc = (i32, i32, i32, i32);
+
+fn union_rect(a: Rc, b: Rc) -> Rc {
+    (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+}
+
+/// 脏矩形 = 上一帧选区 ∪ 当前选区，外扩 `margin`；两者都没有时无需重绘。
+fn dirty_rect(last: Option<Rc>, now: Option<Rc>, margin: i32) -> Option<Rc> {
+    let u = match (last, now) {
+        (Some(a), Some(b)) => union_rect(a, b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => return None,
+    };
+    Some((u.0 - margin, u.1 - margin, u.2 + margin, u.3 + margin))
+}
+
+/// 两矩形的交集；不相交（或为空）返回 `None`。
+fn intersect_rect(a: Rc, b: Rc) -> Option<Rc> {
+    let r = (a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3));
+    (r.2 > r.0 && r.3 > r.1).then_some(r)
+}
+
+/// 把已选入位图的 `dc` 整体压暗：与深灰遮罩做 SRCAND（通道压到约 38%）。
+/// 遮罩只用一条 `width × 64` 的窄带位图分段 AND，不再额外分配一整屏位图。
+fn dim_in_place(dc: HDC, ref_dc: HDC, width: i32, height: i32) -> Result<()> {
+    const BAND: i32 = 64;
+    // SAFETY: 遮罩 DC/位图都在本函数内创建并释放（先恢复原位图再删除）。
+    unsafe {
+        let band_h = BAND.min(height).max(1);
+        let mask_dc = CreateCompatibleDC(Some(ref_dc));
+        let mask = CreateCompatibleBitmap(ref_dc, width, band_h);
+        if mask_dc.is_invalid() || mask.is_invalid() {
+            let _ = DeleteObject(mask.into());
+            let _ = DeleteDC(mask_dc);
+            bail!("创建遮罩位图失败");
+        }
+        let old_mask = SelectObject(mask_dc, mask.into());
+        let gray = CreateSolidBrush(COLORREF(0x00606060));
+        let old_brush = SelectObject(mask_dc, gray.into());
+        let _ = PatBlt(mask_dc, 0, 0, width, band_h, PATCOPY);
+        SelectObject(mask_dc, old_brush);
+        let _ = DeleteObject(gray.into());
+        let mut ok = true;
+        let mut y = 0;
+        while y < height {
+            let h = band_h.min(height - y);
+            if BitBlt(dc, 0, y, width, h, Some(mask_dc), 0, 0, SRCAND).is_err() {
+                ok = false;
+                break;
+            }
+            y += h;
+        }
+        SelectObject(mask_dc, old_mask);
+        let _ = DeleteObject(mask.into());
+        let _ = DeleteDC(mask_dc);
+        if !ok {
+            bail!("压暗整屏失败");
+        }
+    }
+    Ok(())
+}
+
+/// 标记需要重绘的区域：只失效「上一帧选区 ∪ 当前选区」（外扩边框/手柄余量）。
+/// 尚无选区时（鼠标仅移动）不失效，不触发任何重绘。
 fn invalidate() {
     OVERLAY.with(|cell| {
         if let Some(state) = cell.borrow().as_ref() {
-            // SAFETY: hwnd 有效，此调用只标记重绘区域。
+            let now = state.start.map(|s| normalized(s, state.current));
+            let Some((l, t, r, b)) = dirty_rect(state.last_rect, now, DIRTY_MARGIN) else {
+                return;
+            };
+            let rc = RECT { left: l, top: t, right: r, bottom: b };
+            // SAFETY: hwnd 有效，rc 在栈上；此调用只标记重绘区域。
             unsafe {
-                let _ = InvalidateRect(Some(state.hwnd), None, false);
+                let _ = InvalidateRect(Some(state.hwnd), Some(&rc), false);
             }
         }
     });
 }
 
-/// 合成一帧并上屏。**双缓冲**：全帧先在 `buf_dc` 里画完（冻结→压暗→选区复原
+/// 合成脏矩形并上屏。**双缓冲**：脏区先在 `buf_dc` 里画完（压暗底图→选区复原
 /// →边框），再一次 BitBlt 到窗口——屏幕上永远看不到中间态，不闪。
 fn paint() {
     OVERLAY.with(|cell| {
@@ -118,48 +206,61 @@ fn paint() {
 
         unsafe {
             let b = state.buf_dc;
-            let (w, h) = (state.width, state.height);
+            let rc = ps.rcPaint;
+            // 只重绘脏矩形（与客户区求交），其余区域保持上一帧内容。
+            if let Some(paint) = intersect_rect(
+                (rc.left, rc.top, rc.right, rc.bottom),
+                (0, 0, state.width, state.height),
+            ) {
+                let (px, py, pr, pb) = paint;
+                // 1) 预合成的压暗整屏打底（一次 BitBlt，替代原来的整屏冻结 + 整屏 SRCAND）。
+                let _ = BitBlt(b, px, py, pr - px, pb - py, Some(state.dim_dc), px, py, SRCCOPY);
 
-            // 1) 冻结画面打底：窗口客户区与虚拟桌面 1:1 对应。
-            let _ = BitBlt(b, 0, 0, w, h, Some(state.mem_dc), 0, 0, SRCCOPY);
-            // 2) 整屏压暗：预生成的深灰位图 SRCAND，把通道压到 ~38%。
-            let _ = BitBlt(b, 0, 0, w, h, Some(state.dim_dc), 0, 0, SRCAND);
-
-            // 3) 选区内复原为原始亮度（选区内亮、选区外暗的关键）。
-            if let Some(start) = state.start {
-                let (l, t, r, bt) = normalized(start, state.current);
-                let sw = (r - l).max(1);
-                let sh = (bt - t).max(1);
-                let _ = BitBlt(b, l, t, sw, sh, Some(state.mem_dc), l, t, SRCCOPY);
-
-                // 4) 边框：**空画刷**（GDI Rectangle 会用当前画刷填充矩形内部，
-                //    默认白刷子会把选区内容整个涂掉）+ 2px 羽毛蓝边框（与应用强调色
-                //    rgb(84,160,255) 一致，COLORREF 按 BGR 排布），清晰不糊内容。
-                let null_brush = GetStockObject(NULL_BRUSH);
-                let old_brush = SelectObject(b, null_brush);
-                let pen =
-                    CreatePen(windows::Win32::Graphics::Gdi::PS_SOLID, 2, COLORREF(0x00FF_A054)); // 羽毛蓝
-                let old_pen = SelectObject(b, pen.into());
-                let _ = Rectangle(b, l, t, r, bt);
-                // 5) 四角手柄：与边框同色的小方块，选区边界一眼可辨；选区太小时不画，
-                //    避免糊成一团（手柄只画在 buf_dc 上，不进识别用的冻结位图）。
-                if sw >= 24 && sh >= 24 {
-                    let handle_brush = CreateSolidBrush(COLORREF(0x00FF_A054));
-                    let prev_brush = SelectObject(b, handle_brush.into());
-                    const H: i32 = 4; // 手柄半边长（8×8）
-                    for (cx, cy) in [(l, t), (r, t), (l, bt), (r, bt)] {
-                        let _ = Rectangle(b, cx - H, cy - H, cx + H, cy + H);
+                if let Some(start) = state.start {
+                    let (l, t, r, bt) = normalized(start, state.current);
+                    let sw = (r - l).max(1);
+                    let sh = (bt - t).max(1);
+                    // 2) 选区内复原为原始亮度（选区内亮、选区外暗的关键），
+                    //    只复制与脏矩形相交的部分。
+                    if let Some((il, it, ir, ib)) = intersect_rect((l, t, l + sw, t + sh), paint) {
+                        let _ = BitBlt(
+                            b,
+                            il,
+                            it,
+                            ir - il,
+                            ib - it,
+                            Some(state.mem_dc),
+                            il,
+                            it,
+                            SRCCOPY,
+                        );
                     }
-                    SelectObject(b, prev_brush);
-                    let _ = DeleteObject(handle_brush.into());
-                }
-                SelectObject(b, old_pen);
-                let _ = DeleteObject(pen.into());
-                SelectObject(b, old_brush);
-            }
 
-            // 6) 一次性上屏（唯一一次屏幕写入）。
-            let _ = BitBlt(hdc, 0, 0, w, h, Some(b), 0, 0, SRCCOPY);
+                    // 3) 边框：**空画刷**（GDI Rectangle 会用当前画刷填充矩形内部，
+                    //    默认白刷子会把选区内容整个涂掉）+ 2px 羽毛蓝边框（与应用强调色
+                    //    rgb(84,160,255) 一致，COLORREF 按 BGR 排布）。画笔/画刷是缓存的，
+                    //    每帧只做 SelectObject，不再创建销毁。
+                    let old_brush = SelectObject(b, state.null_brush);
+                    let old_pen = SelectObject(b, state.pen.into());
+                    let _ = Rectangle(b, l, t, r, bt);
+                    // 4) 四角手柄：与边框同色的小方块；选区太小时不画，避免糊成一团
+                    //    （手柄只画在 buf_dc 上，不进识别用的冻结位图）。
+                    if sw >= 24 && sh >= 24 {
+                        let prev_brush = SelectObject(b, state.handle_brush.into());
+                        const H: i32 = HANDLE_HALF;
+                        for (cx, cy) in [(l, t), (r, t), (l, bt), (r, bt)] {
+                            let _ = Rectangle(b, cx - H, cy - H, cx + H, cy + H);
+                        }
+                        SelectObject(b, prev_brush);
+                    }
+                    SelectObject(b, old_pen);
+                    SelectObject(b, old_brush);
+                }
+
+                // 5) 只把脏矩形上屏。
+                let _ = BitBlt(hdc, px, py, pr - px, pb - py, Some(b), px, py, SRCCOPY);
+            }
+            state.last_rect = state.start.map(|s| normalized(s, state.current));
             let _ = EndPaint(state.hwnd, &ps);
         }
     });
@@ -187,12 +288,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            OVERLAY.with(|cell| {
-                if let Some(state) = cell.borrow_mut().as_mut() {
+            // 未按下左键（尚无选区）时只记录位置、不重绘；拖拽中才失效脏矩形。
+            let dragging = OVERLAY.with(|cell| {
+                cell.borrow_mut().as_mut().is_some_and(|state| {
                     state.current = cursor(hwnd);
-                }
+                    state.start.is_some()
+                })
             });
-            invalidate();
+            if dragging {
+                invalidate();
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -363,11 +468,11 @@ pub fn capture_selection_with(opts: &CaptureOptions) -> Result<Option<Frame>> {
             // CAPTUREBLT：连分层窗口（悬浮 UI / 下拉菜单）一起截入；
             // 代价是可能拍到光标、个别驱动会闪，故默认不加。
             let rop = if opts.layered { SRCCOPY | CAPTUREBLT } else { SRCCOPY };
-            if !BitBlt(mem_dc, 0, 0, width, height, Some(screen_dc), vx, vy, rop).is_ok() {
+            if BitBlt(mem_dc, 0, 0, width, height, Some(screen_dc), vx, vy, rop).is_err() {
                 bail!("冻结屏幕失败");
             }
 
-            // 整屏深灰位图，用于 SRCAND 压暗选区外区域。
+            // 整屏压暗位图：初始化时一次性预合成（冻结画面 × 深灰遮罩），每帧只取底。
             let dim_bitmap = CreateCompatibleBitmap(screen_dc, width, height);
             let dim_dc = CreateCompatibleDC(Some(screen_dc));
             if dim_bitmap.is_invalid() || dim_dc.is_invalid() {
@@ -377,11 +482,10 @@ pub fn capture_selection_with(opts: &CaptureOptions) -> Result<Option<Frame>> {
             res.dim_dc = Some(dim_dc);
             let old_dim = SelectObject(dim_dc, dim_bitmap.into());
             res.old_dim = Some(old_dim);
-            let gray = CreateSolidBrush(COLORREF(0x00606060));
-            let old_brush = SelectObject(dim_dc, gray.into());
-            let _ = PatBlt(dim_dc, 0, 0, width, height, PATCOPY);
-            SelectObject(dim_dc, old_brush);
-            let _ = DeleteObject(gray.into());
+            if BitBlt(dim_dc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY).is_err() {
+                bail!("预合成压暗画面失败");
+            }
+            dim_in_place(dim_dc, screen_dc, width, height)?;
 
             // 全帧合成缓冲（双缓冲防闪）：整帧在内存里画完再一次上屏。
             let buf = CreateCompatibleBitmap(screen_dc, width, height);
@@ -393,6 +497,21 @@ pub fn capture_selection_with(opts: &CaptureOptions) -> Result<Option<Frame>> {
             res.buf_dc = Some(buf_dc);
             let old_buf = SelectObject(buf_dc, buf.into());
             res.old_buf = Some(old_buf);
+
+            // 边框画笔 / 手柄画刷只创建一次，整个选区期间复用（原先每帧创建销毁）。
+            let pen = CreatePen(
+                windows::Win32::Graphics::Gdi::PS_SOLID,
+                PEN_WIDTH,
+                COLORREF(0x00FF_A054),
+            );
+            let handle_brush = CreateSolidBrush(COLORREF(0x00FF_A054));
+            if pen.is_invalid() || handle_brush.is_invalid() {
+                let _ = DeleteObject(pen.into());
+                let _ = DeleteObject(handle_brush.into());
+                bail!("创建画笔/画刷失败");
+            }
+            res.pen = Some(pen);
+            res.handle_brush = Some(handle_brush);
 
             let class_name = w!("FeatherOCR.SelectionOverlay");
             let instance = GetModuleHandleW(None).unwrap_or_default();
@@ -447,6 +566,10 @@ pub fn capture_selection_with(opts: &CaptureOptions) -> Result<Option<Frame>> {
                     current: (0, 0),
                     done: false,
                     cancelled: false,
+                    pen,
+                    handle_brush,
+                    null_brush: GetStockObject(NULL_BRUSH),
+                    last_rect: None,
                 });
             });
 
@@ -472,12 +595,18 @@ pub fn capture_selection_with(opts: &CaptureOptions) -> Result<Option<Frame>> {
             let mut prev_enter = false;
             let mut prev_lbutton = false;
             loop {
+                // WM_QUIT 要退出外层循环（只 break 内层 while 会让外层空转）。
+                let mut quit_seen = false;
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
+                        quit_seen = true;
                         break;
                     }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+                }
+                if quit_seen {
+                    break;
                 }
 
                 // 用 GetAsyncKeyState 兜底：即使窗口没能抢到焦点、或按键消息被
@@ -560,8 +689,20 @@ pub fn capture_selection_with(opts: &CaptureOptions) -> Result<Option<Frame>> {
                     if state.cancelled || !state.done {
                         None
                     } else {
-                        let rect = normalized(state.start.unwrap_or((0, 0)), state.current);
-                        Some((state, rect))
+                        // 拖到屏幕外时 current 可能越出客户区：裁回 [0,width]×[0,height]，
+                        // 裁完为空则视为取消，避免 BitBlt 读到黑边或失败。
+                        let (l, t, r, b) = normalized(state.start.unwrap_or((0, 0)), state.current);
+                        let rect = (
+                            l.clamp(0, state.width),
+                            t.clamp(0, state.height),
+                            r.clamp(0, state.width),
+                            b.clamp(0, state.height),
+                        );
+                        if rect.2 - rect.0 < 1 || rect.3 - rect.1 < 1 {
+                            None
+                        } else {
+                            Some((state, rect))
+                        }
                     }
                 })
             });
@@ -605,6 +746,9 @@ struct SelectionGuard {
     buf_dc: Option<HDC>,
     old_buf: Option<HGDIOBJ>,
     buf: Option<HBITMAP>,
+    /// 缓存的边框画笔 / 手柄画刷（随绘制资源一并释放）。
+    pen: Option<HPEN>,
+    handle_brush: Option<HBRUSH>,
     hwnd: Option<HWND>,
     /// 已成功注册的窗口类对应的模块实例（注销类时必须传入同一实例）。
     class: Option<HINSTANCE>,
@@ -630,6 +774,12 @@ impl SelectionGuard {
     fn release_paint(&mut self) {
         // SAFETY: 仅释放本守卫创建的句柄；先恢复 DC 的原位图再删除对象（GDI 规则）。
         unsafe {
+            if let Some(p) = self.pen.take() {
+                let _ = DeleteObject(p.into());
+            }
+            if let Some(hb) = self.handle_brush.take() {
+                let _ = DeleteObject(hb.into());
+            }
             if let Some(dc) = self.buf_dc.take() {
                 if let Some(old) = self.old_buf.take() {
                     let _ = SelectObject(dc, old);
@@ -679,44 +829,66 @@ impl Drop for SelectionGuard {
         OVERLAY.with(|cell| {
             let _ = cell.borrow_mut().take();
         });
-        // SAFETY: 仅释放本函数创建的句柄；对无效句柄调用这些函数是安全空操作。
-        unsafe {
-            if let Some(hwnd) = self.hwnd.take() {
-                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
-            }
-            if let Some(inst) = self.class.take() {
-                let _ = UnregisterClassW(w!("FeatherOCR.SelectionOverlay"), Some(inst));
-            }
-            if let Some(dc) = self.buf_dc.take() {
-                if let Some(old) = self.old_buf.take() {
-                    let _ = SelectObject(dc, old);
-                }
-                let _ = DeleteDC(dc);
-            }
-            if let Some(b) = self.buf.take() {
-                let _ = DeleteObject(b.into());
-            }
-            if let Some(dc) = self.dim_dc.take() {
-                if let Some(old) = self.old_dim.take() {
-                    let _ = SelectObject(dc, old);
-                }
-                let _ = DeleteDC(dc);
-            }
-            if let Some(b) = self.dim_bitmap.take() {
-                let _ = DeleteObject(b.into());
-            }
-            if let Some(dc) = self.mem_dc.take() {
-                if let Some(old) = self.old.take() {
-                    let _ = SelectObject(dc, old);
-                }
-                let _ = DeleteDC(dc);
-            }
-            if let Some(b) = self.frozen.take() {
-                let _ = DeleteObject(b.into());
-            }
-            if let Some(dc) = self.screen_dc.take() {
-                let _ = DeleteDC(dc);
-            }
-        }
+        // 复用三个 release 方法（均幂等：句柄已取走则是空操作），释放逻辑只此一份。
+        self.close_window();
+        self.release_paint();
+        self.release_frozen();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_rect_none_when_no_selection() {
+        assert_eq!(dirty_rect(None, None, 8), None);
+    }
+
+    #[test]
+    fn dirty_rect_expands_single_rect_by_margin() {
+        let r = (10, 20, 30, 40);
+        assert_eq!(dirty_rect(None, Some(r), 8), Some((2, 12, 38, 48)));
+        assert_eq!(dirty_rect(Some(r), None, 8), Some((2, 12, 38, 48)));
+    }
+
+    #[test]
+    fn dirty_rect_unions_last_and_now() {
+        let last = (10, 10, 50, 50);
+        let now = (20, 5, 80, 40);
+        assert_eq!(dirty_rect(Some(last), Some(now), 0), Some((10, 5, 80, 50)));
+        assert_eq!(dirty_rect(Some(last), Some(now), 8), Some((2, -3, 88, 58)));
+    }
+
+    #[test]
+    fn union_rect_is_commutative() {
+        let a = (0, 0, 10, 10);
+        let b = (5, 5, 20, 15);
+        assert_eq!(union_rect(a, b), union_rect(b, a));
+        assert_eq!(union_rect(a, b), (0, 0, 20, 15));
+    }
+
+    #[test]
+    fn intersect_rect_overlap_clips_to_common_area() {
+        assert_eq!(intersect_rect((0, 0, 100, 100), (50, 60, 150, 200)), Some((50, 60, 100, 100)));
+    }
+
+    #[test]
+    fn intersect_rect_disjoint_or_touching_is_none() {
+        assert_eq!(intersect_rect((0, 0, 10, 10), (20, 20, 30, 30)), None);
+        assert_eq!(intersect_rect((0, 0, 10, 10), (10, 0, 20, 10)), None);
+    }
+
+    #[test]
+    fn dirty_margin_covers_handle_and_pen() {
+        // 手柄从角点外扩 HANDLE_HALF，边框画笔向外再占 PEN_WIDTH/2。
+        const { assert!(DIRTY_MARGIN >= HANDLE_HALF + PEN_WIDTH / 2) };
+    }
+
+    #[test]
+    fn intersect_rect_clips_dirty_rect_to_client_area() {
+        // 脏矩形外扩后可能越出客户区，需裁回 (0,0,w,h)。
+        let dirty = dirty_rect(Some((0, 0, 10, 10)), None, 8).unwrap();
+        assert_eq!(intersect_rect(dirty, (0, 0, 1920, 1080)), Some((0, 0, 18, 18)));
     }
 }
