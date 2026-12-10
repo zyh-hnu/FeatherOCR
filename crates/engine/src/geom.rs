@@ -40,17 +40,16 @@ fn cross(o: Point, a: Point, b: Point) -> f32 {
     da.x * db.y - da.y * db.x
 }
 
-/// 去除 NaN / 无穷大的点，按 (x, y) 排序并去重。
-fn clean_sorted(points: &[Point]) -> Vec<Point> {
-    let mut pts: Vec<Point> =
-        points.iter().copied().filter(|p| p.x.is_finite() && p.y.is_finite()).collect();
-    pts.sort_by(|a, b| {
+/// 去除 NaN / 无穷大的点，按 (x, y) 排序并去重，结果写入 `out`（先清空，复用其容量）。
+fn clean_sorted_into(points: &[Point], out: &mut Vec<Point>) {
+    out.clear();
+    out.extend(points.iter().copied().filter(|p| p.x.is_finite() && p.y.is_finite()));
+    out.sort_by(|a, b| {
         a.x.partial_cmp(&b.x)
             .expect("已过滤非有限值")
             .then(a.y.partial_cmp(&b.y).expect("已过滤非有限值"))
     });
-    pts.dedup();
-    pts
+    out.dedup();
 }
 
 /// 凸包（Andrew 单调链），去掉共线的中间点。
@@ -58,13 +57,22 @@ fn clean_sorted(points: &[Point]) -> Vec<Point> {
 /// 返回顺序：从最左的点出发，先沿上边缘（y 较小）走到最右点，再沿下边缘回来。
 /// 非有限坐标的点被忽略。少于 3 个点时原样返回。
 pub fn convex_hull(points: &[Point]) -> Vec<Point> {
-    let pts = clean_sorted(points);
-    let n = pts.len();
+    let (mut scratch, mut hull) = (Vec::new(), Vec::new());
+    convex_hull_into(points, &mut scratch, &mut hull);
+    hull
+}
+
+/// 同 [`convex_hull`]，但排序用的临时缓冲 `scratch` 与结果 `hull` 都由调用方提供（先清空，复用容量）。
+pub fn convex_hull_into(points: &[Point], scratch: &mut Vec<Point>, hull: &mut Vec<Point>) {
+    clean_sorted_into(points, scratch);
+    hull.clear();
+    let n = scratch.len();
     if n <= 2 {
-        return pts;
+        hull.extend_from_slice(scratch);
+        return;
     }
-    let mut hull: Vec<Point> = Vec::with_capacity(2 * n);
-    for &p in &pts {
+    hull.reserve(2 * n);
+    for &p in scratch.iter() {
         while hull.len() >= 2 && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0 {
             hull.pop();
         }
@@ -72,7 +80,7 @@ pub fn convex_hull(points: &[Point]) -> Vec<Point> {
     }
     // 下一个循环不得弹出下边缘的结果
     let lower_size = hull.len() + 1;
-    for &p in pts.iter().rev().skip(1) {
+    for &p in scratch.iter().rev().skip(1) {
         while hull.len() >= lower_size
             && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0
         {
@@ -81,7 +89,6 @@ pub fn convex_hull(points: &[Point]) -> Vec<Point> {
         hull.push(p);
     }
     hull.pop(); // 首尾是同一个点
-    hull
 }
 
 /// 把角度归一化到 `(-PI/2, PI/2]`。
@@ -177,7 +184,13 @@ pub fn rect_corners(rect: RotatedRect) -> [Point; 4] {
 
 /// 点是否在矩形内（含边界，容差 1e-3）。
 pub fn rect_contains(rect: RotatedRect, p: Point) -> bool {
-    let (c, s) = (rect.angle.cos(), rect.angle.sin());
+    rect_contains_cs(rect, rect.angle.cos(), rect.angle.sin(), p)
+}
+
+/// 同 [`rect_contains`]，但 `c = cos(angle)`、`s = sin(angle)` 由调用方预先算好。
+/// 在对同一矩形反复判断大量点的内层循环里使用，避免每个点都重算三角函数；结果与 `rect_contains` 逐位一致。
+#[inline]
+pub fn rect_contains_cs(rect: RotatedRect, c: f32, s: f32, p: Point) -> bool {
     let dx = p.x - rect.center.x;
     let dy = p.y - rect.center.y;
     let lx = dx * c + dy * s;

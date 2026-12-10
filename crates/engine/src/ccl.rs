@@ -17,6 +17,24 @@ pub struct Components {
     indices: Vec<u32>,
 }
 
+impl Default for Components {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+/// [`Components::label_into`] 的工作缓冲：容量按历史最大值增长，跨调用复用以避免反复分配。
+#[derive(Debug, Default)]
+pub struct CclScratch {
+    parent: Vec<u32>,
+    labels: Vec<u32>,
+    area_of: Vec<u32>,
+    first_of: Vec<u32>,
+    order: Vec<u32>,
+    compact: Vec<u32>,
+    cursor: Vec<u32>,
+}
+
 #[inline]
 fn find(parent: &mut [u32], mut x: u32) -> u32 {
     // 路径减半
@@ -57,15 +75,38 @@ impl Components {
         min_area: usize,
         max_count: usize,
     ) -> Self {
+        let mut out = Self::empty();
+        out.label_into(&mut CclScratch::default(), mask, width, height, min_area, max_count);
+        out
+    }
+
+    /// 同 [`Components::label`]，但结果写入 `self`、工作内存取自 `scratch`（都先清空并复用容量），
+    /// 稳态下不再做堆分配。输出与 `label` 完全一致。
+    pub fn label_into(
+        &mut self,
+        scratch: &mut CclScratch,
+        mask: &[u8],
+        width: usize,
+        height: usize,
+        min_area: usize,
+        max_count: usize,
+    ) {
         let n = width * height;
         assert_eq!(mask.len(), n, "mask 长度 {} 必须等于 width * height = {n}", mask.len());
+        self.areas.clear();
+        self.offsets.clear();
+        self.offsets.push(0);
+        self.indices.clear();
         if n == 0 || max_count == 0 {
-            return Self::empty();
+            return;
         }
 
+        let CclScratch { parent, labels, area_of, first_of, order, compact, cursor } = scratch;
         // parent[0] 是背景占位，标号从 1 开始
-        let mut parent: Vec<u32> = vec![0];
-        let mut labels = vec![0u32; n];
+        parent.clear();
+        parent.push(0);
+        labels.clear();
+        labels.resize(n, 0);
 
         for y in 0..height {
             let row_start = y * width;
@@ -103,23 +144,25 @@ impl Components {
                     labels[idx] = parent[parent.len() - 1];
                 } else {
                     labels[idx] = min_label;
-                    union(&mut parent, min_label, west);
-                    union(&mut parent, min_label, north_west);
-                    union(&mut parent, min_label, north);
-                    union(&mut parent, min_label, north_east);
+                    union(parent, min_label, west);
+                    union(parent, min_label, north_west);
+                    union(parent, min_label, north);
+                    union(parent, min_label, north_east);
                 }
             }
         }
 
         // 第二遍：解析根标号，统计面积与首个下标
         let num_labels = parent.len();
-        let mut area_of = vec![0u32; num_labels];
-        let mut first_of = vec![u32::MAX; num_labels];
+        area_of.clear();
+        area_of.resize(num_labels, 0);
+        first_of.clear();
+        first_of.resize(num_labels, u32::MAX);
         for (idx, lbl) in labels.iter_mut().enumerate() {
             if *lbl == 0 {
                 continue;
             }
-            let root = find(&mut parent, *lbl);
+            let root = find(parent, *lbl);
             *lbl = root;
             let r = root as usize;
             area_of[r] += 1;
@@ -127,44 +170,44 @@ impl Components {
         }
 
         // 筛选并排序：面积达标者，按 (面积降序, 首下标升序)
-        let mut order: Vec<u32> =
-            (1..num_labels as u32).filter(|&r| area_of[r as usize] >= min_area as u32).collect();
-        order.sort_by(|&a, &b| {
+        order.clear();
+        order.extend((1..num_labels as u32).filter(|&r| area_of[r as usize] >= min_area as u32));
+        // 比较键 (面积, 首下标) 全序且无并列，不稳定排序结果相同，且不分配临时缓冲
+        order.sort_unstable_by(|&a, &b| {
             area_of[b as usize]
                 .cmp(&area_of[a as usize])
                 .then(first_of[a as usize].cmp(&first_of[b as usize]))
         });
         order.truncate(max_count);
 
-        let mut compact = vec![u32::MAX; num_labels];
+        compact.clear();
+        compact.resize(num_labels, u32::MAX);
         for (new_id, &root) in order.iter().enumerate() {
             compact[root as usize] = new_id as u32;
         }
 
-        let areas: Vec<u32> = order.iter().map(|&r| area_of[r as usize]).collect();
-        let mut offsets = Vec::with_capacity(areas.len() + 1);
+        self.areas.extend(order.iter().map(|&r| area_of[r as usize]));
         let mut acc = 0u32;
-        offsets.push(0);
-        for &a in &areas {
+        for &a in &self.areas {
             acc += a;
-            offsets.push(acc);
+            self.offsets.push(acc);
         }
         // 按像素扫描顺序把每个像素写入其所属连通域的段内；段内自然保持升序
-        let mut indices = vec![0u32; acc as usize];
-        let mut cursor = offsets.clone();
+        self.indices.resize(acc as usize, 0);
+        cursor.clear();
+        cursor.extend_from_slice(&self.offsets);
         for (idx, &root) in labels.iter().enumerate() {
             if root != 0 && compact[root as usize] != u32::MAX {
                 let c = compact[root as usize] as usize;
-                indices[cursor[c] as usize] = idx as u32;
+                self.indices[cursor[c] as usize] = idx as u32;
                 cursor[c] += 1;
             }
         }
         debug_assert!(
-            cursor[..cursor.len() - 1] == offsets[1..],
-            "每个连通域的段应恰好被填满：cursor={cursor:?} offsets={offsets:?} order={order:?}"
+            cursor[..cursor.len() - 1] == self.offsets[1..],
+            "每个连通域的段应恰好被填满：cursor={cursor:?} offsets={:?} order={order:?}",
+            self.offsets
         );
-
-        Self { areas, offsets, indices }
     }
 
     fn empty() -> Self {
@@ -254,6 +297,32 @@ mod tests {
             self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (self.0 >> 33) as u32
         }
+    }
+
+    #[test]
+    fn label_into_reuse_matches_fresh_label() {
+        // 同一组缓冲跨尺寸、跨参数反复使用，结果必须与全新分配的 label 完全一致
+        let mut rng = Lcg(42);
+        let mut scratch = CclScratch::default();
+        let mut reused = Components::default();
+        for round in 0..40 {
+            let w = 1 + (rng.next_u32() % 24) as usize;
+            let h = 1 + (rng.next_u32() % 24) as usize;
+            let density = 20 + rng.next_u32() % 60;
+            let max_count = 1 + (rng.next_u32() % 8) as usize;
+            let min_area = 1 + (rng.next_u32() % 3) as usize;
+            let mask: Vec<u8> =
+                (0..w * h).map(|_| u8::from(rng.next_u32() % 100 < density)).collect();
+            reused.label_into(&mut scratch, &mask, w, h, min_area, max_count);
+            assert_eq!(
+                reused,
+                Components::label(&mask, w, h, min_area, max_count),
+                "第 {round} 轮 {w}x{h}"
+            );
+        }
+        // 空输入后也能继续正常使用
+        reused.label_into(&mut scratch, &[], 0, 0, 1, 10);
+        assert!(reused.is_empty());
     }
 
     #[test]

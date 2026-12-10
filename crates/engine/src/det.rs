@@ -6,9 +6,9 @@
 use std::time::Instant;
 
 use anyhow::Result;
-use ort::{session::Session, value::Tensor};
+use ort::{session::Session, value::TensorRef};
 
-use crate::ccl::Components;
+use crate::ccl::{CclScratch, Components};
 use crate::geom::{self, Point, RotatedRect};
 use crate::imgproc::{self, RgbImage};
 
@@ -80,12 +80,25 @@ pub struct Detector {
     session: Session,
     /// 跨调用复用的后处理缓冲（引擎单线程串行访问，无并发问题）。
     scratch: DetScratch,
+    /// 推理输入张量的复用缓冲（`TensorRef` 借用它，不再每次分配 3×W×H 的 f32）。
+    input: Vec<f32>,
 }
 
 /// DBNet 后处理热路径缓冲：容量按历史最大值增长，避免每次识别反复 malloc。
-struct DetScratch {
+#[derive(Debug, Default)]
+pub struct DetScratch {
     /// 二值化 mask（复用）。
     mask: Vec<u8>,
+    /// 连通域标记的工作内存（整图大小的 labels 等）。
+    ccl: CclScratch,
+    /// 连通域结果（CSR 缓冲复用）。
+    comps: Components,
+    /// 当前连通域参与求凸包的点。
+    pts: Vec<Point>,
+    /// 求凸包时排序用的临时缓冲。
+    hull_tmp: Vec<Point>,
+    /// 凸包结果。
+    hull: Vec<Point>,
 }
 
 impl std::fmt::Debug for Detector {
@@ -108,7 +121,7 @@ pub fn det_input_size(width: u32, height: u32, limit: SideLimit) -> (u32, u32) {
 
 impl Detector {
     pub fn new(session: Session) -> Self {
-        Self { session, scratch: DetScratch { mask: Vec::new() } }
+        Self { session, scratch: DetScratch::default(), input: Vec::new() }
     }
 
     /// 对一张 RGB 图做文本检测。
@@ -138,9 +151,11 @@ impl Detector {
     ) -> Result<(Vec<DetBox>, DetTiming)> {
         let t0 = t_pre.unwrap_or_else(Instant::now);
         let (rw, rh) = (det_image.width, det_image.height);
-        let data = imgproc::to_chw_normalized(det_image, 1.0 / 255.0, DET_MEAN, DET_STD);
-        let input =
-            Tensor::from_array(([1usize, 3, rh as usize, rw as usize], data.into_boxed_slice()))?;
+        imgproc::to_chw_normalized_into(det_image, 1.0 / 255.0, DET_MEAN, DET_STD, &mut self.input);
+        let input = TensorRef::from_array_view((
+            [1usize, 3, rh as usize, rw as usize],
+            self.input.as_slice(),
+        ))?;
         let t1 = Instant::now();
 
         let outputs = self.session.run(ort::inputs![input])?;
@@ -159,7 +174,7 @@ impl Detector {
             src_width as f32 / rw as f32,
             src_height as f32 / rh as f32,
             params,
-            &mut self.scratch.mask,
+            &mut self.scratch,
         );
         let t3 = Instant::now();
 
@@ -190,11 +205,13 @@ fn mean_prob_in_rect(probs: &[f32], w: usize, h: usize, rect: RotatedRect) -> f3
     }
     let (xa, ya) = ((x0.floor().max(0.0) as usize).min(w), (y0.floor().max(0.0) as usize).min(h));
     let (xb, yb) = ((x1.ceil().max(0.0) as usize).min(w), (y1.ceil().max(0.0) as usize).min(h));
+    // cos/sin 只依赖矩形，提到像素循环之外
+    let (rc, rs) = (rect.angle.cos(), rect.angle.sin());
     let (mut sum, mut n) = (0.0f32, 0usize);
     for y in ya..yb {
         for x in xa..xb {
             let c = Point::new(x as f32 + 0.5, y as f32 + 0.5);
-            if geom::rect_contains(rect, c) {
+            if geom::rect_contains_cs(rect, rc, rs, c) {
                 sum += probs[y * w + x];
                 n += 1;
             }
@@ -203,8 +220,32 @@ fn mean_prob_in_rect(probs: &[f32], w: usize, h: usize, rect: RotatedRect) -> f3
     if n == 0 { 0.0 } else { sum / n as f32 }
 }
 
+/// 把连通域像素（升序线性下标）中每一行最左、最右的像素中心压入 `out`。
+///
+/// 凸包的顶点只可能是各行的端点（行内中间的点必在同一行两端点的连线上），
+/// 所以只用这些点求凸包结果与用全部像素完全相同，但参与排序的点数从“面积”降到“约 2×行数”。
+fn push_row_extremes(indices: &[u32], w: usize, out: &mut Vec<Point>) {
+    let w = w.max(1);
+    let pt = |idx: usize| Point::new((idx % w) as f32 + 0.5, (idx / w) as f32 + 0.5);
+    let mut i = 0;
+    while i < indices.len() {
+        let first = indices[i] as usize;
+        let row = first / w;
+        let mut j = i;
+        while j + 1 < indices.len() && indices[j + 1] as usize / w == row {
+            j += 1;
+        }
+        out.push(pt(first));
+        let last = indices[j] as usize;
+        if last != first {
+            out.push(pt(last));
+        }
+        i = j + 1;
+    }
+}
+
 /// DBNet 后处理。`probs` 为 `[h][w]` 行优先概率图；`(sx, sy)` 为检测图 → 原图的缩放系数。
-/// `mask_out` 为调用方提供的复用缓冲（写入二值化 mask）。
+/// `s` 为调用方提供的复用缓冲（mask、连通域、凸包等临时内存都在其中，稳态下不再分配）。
 pub fn decode_db(
     probs: &[f32],
     w: usize,
@@ -212,20 +253,21 @@ pub fn decode_db(
     sx: f32,
     sy: f32,
     p: &DetParams,
-    mask_out: &mut Vec<u8>,
+    s: &mut DetScratch,
 ) -> Vec<DetBox> {
-    mask_out.clear();
-    mask_out.resize(w * h, 0u8);
-    for (i, &v) in probs.iter().enumerate() {
-        mask_out[i] = u8::from(v > p.thresh);
+    let DetScratch { mask, ccl, comps, pts, hull_tmp, hull } = s;
+    mask.clear();
+    mask.resize(w * h, 0u8);
+    for (m, &v) in mask.iter_mut().zip(probs) {
+        *m = u8::from(v > p.thresh);
     }
-    let comps = Components::label(mask_out.as_slice(), w, h, 1, p.max_candidates);
+    comps.label_into(ccl, mask.as_slice(), w, h, 1, p.max_candidates);
     let mut out = Vec::new();
     for i in 0..comps.len() {
-        let pts: Vec<Point> =
-            comps.points(i, w).into_iter().map(|(x, y)| Point::new(x, y)).collect();
-        let hull = geom::convex_hull(&pts);
-        let Some(rect) = geom::min_area_rect(&hull) else {
+        pts.clear();
+        push_row_extremes(comps.indices(i), w, pts);
+        geom::convex_hull_into(pts, hull_tmp, hull);
+        let Some(rect) = geom::min_area_rect(hull) else {
             continue;
         };
         if rect.width.min(rect.height) < p.min_size {
@@ -235,7 +277,7 @@ pub fn decode_db(
         if score < p.box_thresh {
             continue;
         }
-        let perimeter = geom::polygon_perimeter(&hull);
+        let perimeter = geom::polygon_perimeter(hull);
         let dist = if perimeter > 0.0 { comps.area(i) * p.unclip_ratio / perimeter } else { 0.0 };
         let expanded = RotatedRect {
             width: rect.width + 2.0 * dist,
@@ -244,7 +286,8 @@ pub fn decode_db(
         };
         // 非等比缩放下旋转矩形会变形：先变换四个角点，再重新求最小外接矩形
         let corners = geom::rect_corners(expanded).map(|c| Point::new(c.x * sx, c.y * sy));
-        let Some(rect_orig) = geom::min_area_rect(&geom::convex_hull(&corners)) else {
+        geom::convex_hull_into(&corners, hull_tmp, hull);
+        let Some(rect_orig) = geom::min_area_rect(hull) else {
             continue;
         };
         if rect_orig.width * rect_orig.height < p.min_area {
@@ -273,8 +316,7 @@ mod tests {
 
     /// 测试便捷包装：自动提供复用 mask 缓冲。
     fn db(probs: &[f32], w: usize, h: usize, sx: f32, sy: f32, p: &DetParams) -> Vec<DetBox> {
-        let mut mask = Vec::new();
-        decode_db(probs, w, h, sx, sy, p, &mut mask)
+        decode_db(probs, w, h, sx, sy, p, &mut DetScratch::default())
     }
 
     #[test]
@@ -392,6 +434,73 @@ mod tests {
         assert_eq!(db(&probs, w, h, 1.0, 1.0, &p1).len(), 1);
         let p0 = DetParams { max_candidates: 0, ..p };
         assert!(db(&probs, w, h, 1.0, 1.0, &p0).is_empty(), "max_candidates=0 应无结果");
+    }
+
+    #[test]
+    fn row_extreme_hull_matches_full_hull() {
+        let (w, h) = (40usize, 30usize);
+        let mut seed = 7u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for _ in 0..20 {
+            let mask: Vec<u8> = (0..w * h).map(|_| u8::from(rnd() % 100 < 55)).collect();
+            let comps = Components::label(&mask, w, h, 1, usize::MAX);
+            for i in 0..comps.len() {
+                let full: Vec<Point> =
+                    comps.points(i, w).into_iter().map(|(x, y)| Point::new(x, y)).collect();
+                let mut ext = Vec::new();
+                push_row_extremes(comps.indices(i), w, &mut ext);
+                assert_eq!(geom::convex_hull(&ext), geom::convex_hull(&full), "连通域 {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn decode_db_scratch_reuse_matches_fresh() {
+        let p = DetParams::default();
+        let blob = |w: usize, h: usize, x0: usize, x1: usize, y0: usize, y1: usize| {
+            let mut probs = vec![0.0f32; w * h];
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    probs[y * w + x] = 0.9;
+                }
+            }
+            probs
+        };
+        let imgs = [
+            (128usize, 64usize, blob(128, 64, 8, 100, 10, 30)),
+            (64, 32, blob(64, 32, 8, 40, 12, 20)),
+            (96, 48, blob(96, 48, 4, 60, 4, 14)),
+            (128, 64, blob(128, 64, 8, 100, 10, 30)),
+        ];
+        let mut shared = DetScratch::default();
+        for (w, h, probs) in &imgs {
+            let a = decode_db(probs, *w, *h, 1.5, 2.0, &p, &mut shared);
+            let b = decode_db(probs, *w, *h, 1.5, 2.0, &p, &mut DetScratch::default());
+            assert_eq!(a, b, "复用缓冲不应改变结果 {w}x{h}");
+            assert!(!a.is_empty());
+        }
+    }
+
+    #[test]
+    fn mean_prob_in_rect_rotated_matches_reference() {
+        let (w, h) = (48usize, 48usize);
+        let probs: Vec<f32> = (0..w * h).map(|i| (i % 7) as f32 / 7.0).collect();
+        let r =
+            RotatedRect { center: Point::new(24.0, 22.0), width: 30.0, height: 9.0, angle: 0.4 };
+        let (mut sum, mut n) = (0.0f32, 0usize);
+        for y in 0..h {
+            for x in 0..w {
+                if geom::rect_contains(r, Point::new(x as f32 + 0.5, y as f32 + 0.5)) {
+                    sum += probs[y * w + x];
+                    n += 1;
+                }
+            }
+        }
+        assert!(n > 0);
+        assert_eq!(mean_prob_in_rect(&probs, w, h, r), sum / n as f32);
     }
 
     #[test]

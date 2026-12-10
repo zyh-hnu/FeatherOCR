@@ -5,7 +5,7 @@
 use std::time::Instant;
 
 use anyhow::Result;
-use ort::{session::Session, value::Tensor};
+use ort::{session::Session, value::TensorRef};
 
 use crate::ctc::Decoder;
 use crate::det::ms;
@@ -97,6 +97,8 @@ struct RecScratch {
     crop: RgbImage,
     /// 缩放后的文本行（容量随调用增长后保持）。
     resized: Vec<RgbImage>,
+    /// 批输入张量的复用缓冲（`TensorRef` 借用它，不再每批分配）。
+    input: Vec<f32>,
 }
 
 impl std::fmt::Debug for Recognizer {
@@ -115,6 +117,7 @@ impl Recognizer {
             scratch: RecScratch {
                 crop: RgbImage { width: 0, height: 0, data: Vec::new() },
                 resized: Vec::new(),
+                input: Vec::new(),
             },
         }
     }
@@ -152,9 +155,11 @@ impl Recognizer {
         let mut buckets: Vec<(u32, Vec<usize>)> = Vec::new(); // (桶宽, 行下标)
         // 只在行数不足时扩充，保留已有元素的 data 容量；resize_bilinear_into 会完整覆盖目标缓冲，无需清空。
         if self.scratch.resized.len() < rects.len() {
-            self.scratch
-                .resized
-                .resize_with(rects.len(), || RgbImage { width: 0, height: 0, data: Vec::new() });
+            self.scratch.resized.resize_with(rects.len(), || RgbImage {
+                width: 0,
+                height: 0,
+                data: Vec::new(),
+            });
         }
         for (i, rect) in rects.iter().enumerate() {
             let w = rect.width.ceil().clamp(1.0, 8192.0) as u32;
@@ -185,7 +190,10 @@ impl Recognizer {
         let mut run_chunk = |chunk: &[usize], bw: u32| -> Result<()> {
             let n = chunk.len();
             let plane = (bw * REC_HEIGHT) as usize;
-            let mut data = vec![0f32; plane * 3 * n];
+            // 补零列必须为 0：clear + resize 会把复用缓冲整体重置为 0
+            let data = &mut self.scratch.input;
+            data.clear();
+            data.resize(plane * 3 * n, 0.0);
             for (k, &i) in chunk.iter().enumerate() {
                 let s = k * plane * 3;
                 imgproc::to_chw_padded_into_slice(
@@ -197,9 +205,9 @@ impl Recognizer {
                     &mut data[s..s + plane * 3],
                 );
             }
-            let input = Tensor::from_array((
+            let input = TensorRef::from_array_view((
                 [n, 3, REC_HEIGHT as usize, bw as usize],
-                data.into_boxed_slice(),
+                data.as_slice(),
             ))?;
             let t_call = Instant::now();
             let outputs = self.session.run(ort::inputs![input])?;
