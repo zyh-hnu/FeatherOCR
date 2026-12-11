@@ -84,7 +84,8 @@ fn cer(gt: &[String], hyp: &[String]) -> f64 {
             dist += edit_distance(g, h);
             total += g.chars().count();
         }
-        if total == 0 { 0.0 } else { dist as f64 / total as f64 }
+        // 与整文口径一致封顶 1.0：否则行数恰好相等但顺序不同的图会算出 >1 的 CER
+        if total == 0 { 0.0 } else { (dist as f64 / total as f64).min(1.0) }
     } else {
         featherocr_engine::ctc::char_error_rate(
             &normalize(&gt.join("\n")),

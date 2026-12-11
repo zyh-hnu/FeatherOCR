@@ -73,7 +73,7 @@ fn cer(gt: &[String], hyp: &[String]) -> f64 {
             dist += edit_distance(g, h);
             total += g.chars().count();
         }
-        if total == 0 { 0.0 } else { dist as f64 / total as f64 }
+        if total == 0 { 0.0 } else { (dist as f64 / total as f64).min(1.0) }
     } else {
         featherocr_engine::ctc::char_error_rate(
             &normalize(&gt.join("\n")),
@@ -156,6 +156,14 @@ fn configs() -> Vec<(String, RecognizeOptions)> {
     add("multi_conf=0.30", &|o| o.multi_char_min_conf = 0.30);
     add("multi_conf=0.70", &|o| o.multi_char_min_conf = 0.70);
     add("single_conf=0.90", &|o| o.single_char_min_conf = 0.90);
+    for aspect in [1.3_f32, 1.6, 2.2] {
+        for conf in [0.90_f32, 0.95, 0.98] {
+            add(&format!("icon_a{aspect}_c{conf}"), &|o| {
+                o.icon_max_aspect = aspect;
+                o.icon_min_conf = conf;
+            });
+        }
+    }
     add("no_filters", &|o| {
         o.single_char_min_conf = 0.0;
         o.multi_char_min_conf = 0.0;

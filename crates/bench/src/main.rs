@@ -349,6 +349,7 @@ fn main() -> Result<()> {
             batch_size: args.rec_batch.unwrap_or(RecOptions::default().batch_size),
             ..RecOptions::default()
         },
+        ..RecognizeOptions::default()
     };
     let cfg = EngineConfig {
         models_dir: models_dir.clone(),

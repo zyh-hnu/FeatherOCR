@@ -369,18 +369,6 @@ fn icon_glyph(px: f32, py: f32) -> bool {
     !barb
 }
 
-#[cfg(test)]
-mod icon_preview {
-    /// 手动预览：`cargo test -p featherocr-app dump_icon -- --ignored`，
-    /// 写出 target/icon_preview.rgba（256×256 RGBA 原始像素）。
-    #[test]
-    #[ignore]
-    fn dump_icon() {
-        let data = super::app_icon();
-        std::fs::write("../../target/icon_preview.rgba", &data.rgba).unwrap();
-    }
-}
-
 /// 识别失败时给出可操作的处理指引；无法归类时返回 `None`。
 fn error_hint(err: &anyhow::Error) -> Option<String> {
     let msg = format!("{err:#}");
@@ -520,4 +508,16 @@ fn memory_mb() -> f32 {
 #[cfg(not(windows))]
 fn memory_pair() -> (f32, f32) {
     (0.0, 0.0)
+}
+
+#[cfg(test)]
+mod icon_preview {
+    /// 手动预览：`cargo test -p featherocr-app dump_icon -- --ignored`，
+    /// 写出 target/icon_preview.rgba（256×256 RGBA 原始像素）。
+    #[test]
+    #[ignore]
+    fn dump_icon() {
+        let data = super::app_icon();
+        std::fs::write("../../target/icon_preview.rgba", &data.rgba).unwrap();
+    }
 }

@@ -91,6 +91,11 @@ pub struct RecognizeOptions {
     /// 无真实多字符文本置信度低于 0.50）。
     /// 0.0 = 不过滤。
     pub multi_char_min_conf: f32,
+    /// 图标样噪声过滤（≤2 字符、近似方形的框）：长宽比小于该值且置信度低于
+    /// `icon_min_conf` 时丢弃。整屏图诊断：`← → 回 跆 可山 ④☆` 等图标被识别成
+    /// 中等置信度的短文本。`icon_min_conf = 0.0` 关闭。
+    pub icon_max_aspect: f32,
+    pub icon_min_conf: f32,
 }
 
 impl Default for RecognizeOptions {
@@ -102,6 +107,9 @@ impl Default for RecognizeOptions {
             insert_cjk_spaces: true,
             single_char_min_conf: 0.80,
             multi_char_min_conf: 0.50,
+            // 真实截图扫描（2026-12-11）：2.2/0.95 使 CER_core 0.1337→0.1249、F1_core 0.9581→0.9608
+            icon_max_aspect: 2.2,
+            icon_min_conf: 0.95,
         }
     }
 }
@@ -408,6 +416,14 @@ impl Engine {
                 && line.confidence < opts.multi_char_min_conf
             {
                 continue;
+            }
+            // 图标样短文本：≤2 字符 + 近似方形 + 置信度不够高
+            if opts.icon_min_conf > 0.0 && line.text.chars().count() <= 2 {
+                let (rw, rh) = (rects[i].width, rects[i].height);
+                let aspect = rw.max(rh) / rw.min(rh).max(1.0);
+                if aspect < opts.icon_max_aspect && line.confidence < opts.icon_min_conf {
+                    continue;
+                }
             }
             let line_text = if opts.insert_cjk_spaces {
                 post::insert_cjk_ascii_spaces(&line.text)
