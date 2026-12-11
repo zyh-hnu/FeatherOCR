@@ -156,6 +156,7 @@ fn configs() -> Vec<(String, RecognizeOptions)> {
     add("multi_conf=0.30", &|o| o.multi_char_min_conf = 0.30);
     add("multi_conf=0.70", &|o| o.multi_char_min_conf = 0.70);
     add("single_conf=0.90", &|o| o.single_char_min_conf = 0.90);
+    add("icon_off", &|o| o.icon_min_conf = 0.0);
     add("use_cls", &|o| o.use_cls = true);
     for aspect in [1.3_f32, 1.6, 2.2] {
         for conf in [0.90_f32, 0.95, 0.98] {
