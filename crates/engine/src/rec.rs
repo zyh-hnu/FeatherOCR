@@ -32,7 +32,10 @@ pub struct RecOptions {
 impl Default for RecOptions {
     fn default() -> Self {
         // 实测（docs/benchmark.md）：上限 320 会把长句压扁，CER 0.41；640 与 480 准确率相近且比 1920 快得多
-        Self { batch_size: 8, width_bucket: 64, max_width: 640, pixel_budget: 250_000 }
+        // 真实截图扫描（2026-12-11，21 张，tests/model_sweep.rs）：640 会压扁长行，
+        // 1280 使 F1_core 0.933→0.958、CER_core 0.177→0.134；1920 仅再好 0.002，不取。
+        // 内存不受影响：批大小由 pixel_budget 限制，单行 1280×48 张量约 0.7 MB。
+        Self { batch_size: 8, width_bucket: 64, max_width: 1280, pixel_budget: 250_000 }
     }
 }
 
