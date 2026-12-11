@@ -7,10 +7,11 @@ use ort::{session::Session, value::Tensor};
 
 use crate::imgproc::{self, RgbImage};
 
-/// 分类输入高度。
-pub const CLS_HEIGHT: u32 = 48;
+/// 分类输入高度（PP-LCNet_x0_25_textline_ori 模型要求 80×160；
+/// 真实截图 143 行 × 正/反两个方向实测：等比补零 / 直接拉伸 / ImageNet 归一化三种预处理均 100% 判对）。
+pub const CLS_HEIGHT: u32 = 80;
 /// 分类输入宽度（固定）。
-pub const CLS_WIDTH: u32 = 192;
+pub const CLS_WIDTH: u32 = 160;
 
 /// 文本行方向分类器。
 pub struct Classifier {
@@ -89,30 +90,31 @@ mod tests {
 
     #[test]
     fn cls_target_width_limits() {
-        assert_eq!(cls_target_width(96, 48), 96);
-        assert_eq!(cls_target_width(1000, 48), 192, "超过 192 截断");
-        assert_eq!(cls_target_width(1, 48), 1);
-        assert_eq!(cls_target_width(0, 0), 48, "退化输入按 1:1");
+        assert_eq!(cls_target_width(96, CLS_HEIGHT), 96);
+        assert_eq!(cls_target_width(1000, CLS_HEIGHT), CLS_WIDTH, "超过上限截断");
+        assert_eq!(cls_target_width(1, CLS_HEIGHT), 1);
+        assert_eq!(cls_target_width(0, 0), CLS_HEIGHT, "退化输入按 1:1");
     }
 
     #[test]
     fn cls_input_centers_and_normalizes() {
-        // 宽 2 高 48 的图，白色 → 1.0；应放在 192 列中间（第 95、96 列），其余为 0
+        // 宽 2 的图，白色 → 1.0；应放在 CLS_WIDTH 列中间（(W-2)/2 起的两列），其余为 0
         let img = RgbImage::new(2, CLS_HEIGHT, [255, 255, 255]);
         let out = cls_input(&img);
         let plane = (CLS_WIDTH * CLS_HEIGHT) as usize;
         assert_eq!(out.len(), plane * 3);
+        let x0 = (CLS_WIDTH as usize - 2) / 2;
         let row0 = &out[..CLS_WIDTH as usize];
         assert!(
-            (row0[95] - 1.0).abs() < 1e-6 && (row0[96] - 1.0).abs() < 1e-6,
+            (row0[x0] - 1.0).abs() < 1e-6 && (row0[x0 + 1] - 1.0).abs() < 1e-6,
             "白色应归一化为 1 并居中放置"
         );
         assert!(
-            row0[..95].iter().all(|&v| v == 0.0) && row0[97..].iter().all(|&v| v == 0.0),
+            row0[..x0].iter().all(|&v| v == 0.0) && row0[x0 + 2..].iter().all(|&v| v == 0.0),
             "两侧补零"
         );
-        assert!((out[plane + 95] - 1.0).abs() < 1e-6, "G 平面同样处理");
-        let black = RgbImage::new(192, CLS_HEIGHT, [0, 0, 0]);
+        assert!((out[plane + x0] - 1.0).abs() < 1e-6, "G 平面同样处理");
+        let black = RgbImage::new(CLS_WIDTH, CLS_HEIGHT, [0, 0, 0]);
         assert!(
             cls_input(&black)[..plane / 2].iter().all(|&v| v == -1.0),
             "黑色归一化为 -1，满宽不补零"
@@ -122,13 +124,13 @@ mod tests {
     #[test]
     #[should_panic(expected = "高度")]
     fn cls_input_wrong_height_panics() {
-        cls_input(&RgbImage::new(2, 24, [0, 0, 0]));
+        cls_input(&RgbImage::new(2, CLS_HEIGHT / 2, [0, 0, 0]));
     }
 
     #[test]
     fn cls_input_uses_left_columns_when_wider_than_192() {
         let img = RgbImage::new(200, CLS_HEIGHT, [255, 0, 0]);
         let out = cls_input(&img);
-        assert!(out[..CLS_WIDTH as usize].iter().all(|&v| v == 1.0), "只取前 192 列");
+        assert!(out[..CLS_WIDTH as usize].iter().all(|&v| v == 1.0), "只取前 CLS_WIDTH 列");
     }
 }
