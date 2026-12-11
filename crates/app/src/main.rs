@@ -19,6 +19,7 @@ mod clipboard_watch;
 mod config;
 mod console;
 mod fonts;
+mod frame_stats;
 mod hotkey;
 mod logging;
 mod single_instance;
@@ -28,6 +29,7 @@ mod toast;
 mod tray_loop;
 mod ui;
 mod update;
+mod wheel;
 mod worker;
 
 use std::sync::{Arc, LazyLock, Mutex};
@@ -174,6 +176,10 @@ fn run() -> Result<i32> {
     if silent {
         show_now = false;
     }
+    // 调试：FEATHEROCR_SHOW_ON_START=settings 启动直接打开设置页（滚动/帧耗时实测用）
+    if std::env::var("FEATHEROCR_SHOW_ON_START").as_deref() == Ok("settings") {
+        *ctrl.view.lock().unwrap() = state::View::Settings;
+    }
     let bench_once = std::env::var_os("FEATHEROCR_BENCH_ONCE").is_some();
     let mut bench_sessions = 0;
     loop {
@@ -211,7 +217,7 @@ fn run() -> Result<i32> {
 
 /// GUI 阶段：创建 eframe 窗口，展示结果/设置；用户关窗后返回（eframe 整体销毁）。
 fn run_gui_session(ctrl: &Shared) -> Result<()> {
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("FeatherOCR")
             .with_inner_size([660.0, 600.0])
@@ -221,6 +227,10 @@ fn run_gui_session(ctrl: &Shared) -> Result<()> {
             .with_icon(ctrl.icon_data()),
         ..Default::default()
     };
+    // 调试：FEATHEROCR_NO_VSYNC=1 关闭垂直同步（区分真实绘制开销与驱动等待 vsync 的空转）
+    if std::env::var_os("FEATHEROCR_NO_VSYNC").is_some() {
+        options.glow_options.vsync = false;
+    }
     let ctrl = ctrl.clone();
     eframe::run_native(
         "FeatherOCR",
@@ -257,7 +267,7 @@ fn show_already_running() {
 }
 
 /// 程序图标：256×256 RGBA，程序化绘制，主题 = "截图取字"：
-/// 羽毛蓝渐变圆角方块 + 白色框选角标 + 三条"识别文本"行。
+/// 蓝紫渐变圆角方块 + 白色羽毛（带羽枝与羽轴）+ 四个框选角标。
 /// 4× 超采样（1024×1024 上累加预乘色后平均）——边缘平滑无锯齿，
 /// 半透明边缘按预乘平均，浅色任务栏上不会出现暗色光晕。
 fn app_icon() -> egui::IconData {
@@ -298,8 +308,8 @@ fn app_icon() -> egui::IconData {
 fn icon_sample(x: f32, y: f32) -> (u8, u8, u8, u8) {
     // 换算到输出像素坐标（0..256，步进 0.25）
     let (px, py) = (x / 4.0, y / 4.0);
-    // 圆角方块 SDF：中心 128，半边 120，圆角 56
-    let (cx, cy, hw, hh, r) = (128.0, 128.0, 120.0, 120.0, 56.0);
+    // 圆角方块 SDF：中心 128，半边 120，圆角 58
+    let (cx, cy, hw, hh, r) = (128.0_f32, 128.0_f32, 120.0_f32, 120.0_f32, 58.0_f32);
     let qx = (px - cx).abs() - hw + r;
     let qy = (py - cy).abs() - hh + r;
     let dist =
@@ -310,31 +320,65 @@ fn icon_sample(x: f32, y: f32) -> (u8, u8, u8, u8) {
     if icon_glyph(px, py) {
         return (255, 255, 255, 255);
     }
-    // 顶部亮（近天蓝）→ 底部沉（深羽毛蓝）的垂直渐变
-    let t = (py / 256.0).clamp(0.0, 1.0);
+    // 左上亮青蓝 → 右下深靛蓝的对角渐变，顶部叠一层很淡的高光
+    let t = ((px + py) / 512.0).clamp(0.0, 1.0);
     let lerp = |a: f32, b: f32| a + (b - a) * t;
-    (lerp(98.0, 24.0) as u8, lerp(180.0, 104.0) as u8, lerp(255.0, 226.0) as u8, 255)
+    let gloss = (1.0 - py / 110.0).max(0.0) * 14.0;
+    let ch = |a: f32, b: f32, g: f32| (lerp(a, b) + g).clamp(0.0, 255.0) as u8;
+    (ch(84.0, 62.0, gloss), ch(190.0, 78.0, gloss), ch(255.0, 238.0, gloss * 0.5), 255)
 }
 
-/// 白色图形：四个框选角标（模拟截图选框）+ 三条递减的"文本行"。
+/// 白色图形：一片带羽枝与羽轴的羽毛（右上尖、左下羽根）+ 四个框选角标（取景框）。
 fn icon_glyph(px: f32, py: f32) -> bool {
-    let bracket = |px: f32, py: f32, mirror_x: bool, mirror_y: bool| -> bool {
-        // 镜像到对应角，再在"左上角"局部坐标系里画 ⌐ 形
+    let bracket = |mirror_x: bool, mirror_y: bool| -> bool {
         let x = if mirror_x { 255.0 - px } else { px };
         let y = if mirror_y { 255.0 - py } else { py };
-        let (o, arm, t) = (64.0, 44.0, 13.0);
-        (x >= o && x <= o + arm && y >= o && y <= o + t)
-            || (x >= o && x <= o + t && y >= o && y <= o + arm)
+        let (o, arm, t) = (46.0_f32, 36.0_f32, 11.0_f32);
+        ((o..=o + arm).contains(&x) && (o..=o + t).contains(&y))
+            || ((o..=o + t).contains(&x) && (o..=o + arm).contains(&y))
     };
-    if bracket(px, py, false, false)
-        || bracket(px, py, true, false)
-        || bracket(px, py, false, true)
-        || bracket(px, py, true, true)
+    if bracket(false, false) || bracket(true, false) || bracket(false, true) || bracket(true, true)
     {
         return true;
     }
-    let rows = [(106.0, 100.0), (130.0, 88.0), (154.0, 62.0)];
-    rows.iter().any(|&(ry, rw)| py >= ry && py <= ry + 12.0 && px >= 86.0 && px <= 86.0 + rw)
+    // 羽毛坐标系：u 沿右上方向（羽尖为正），v 垂直于它
+    let k = std::f32::consts::FRAC_1_SQRT_2;
+    let (dx, dy) = (px - 128.0, py - 128.0);
+    let u = (dx - dy) * k;
+    let v = (dx + dy) * k;
+    // 羽根（延伸出羽片的细杆）
+    if (-96.0..=-60.0).contains(&u) && v.abs() <= 3.2 {
+        return true;
+    }
+    let s = (u - 6.0) / 78.0;
+    if s.abs() >= 1.0 {
+        return false;
+    }
+    // 羽片：椭圆轮廓 + 轻微弯曲
+    let vb = v - 7.0 * (1.0 - s * s);
+    let w = 36.0 * (1.0 - s * s).sqrt();
+    if vb.abs() > w {
+        return false;
+    }
+    // 羽轴（中脉）镂空
+    if vb.abs() < 2.6 && (-62.0..=72.0).contains(&u) {
+        return false;
+    }
+    // 羽枝缝隙：斜向羽尖的细缝
+    let barb = (u - vb.abs()).rem_euclid(17.0) < 2.4 && vb.abs() > 4.0 && s.abs() < 0.86;
+    !barb
+}
+
+#[cfg(test)]
+mod icon_preview {
+    /// 手动预览：`cargo test -p featherocr-app dump_icon -- --ignored`，
+    /// 写出 target/icon_preview.rgba（256×256 RGBA 原始像素）。
+    #[test]
+    #[ignore]
+    fn dump_icon() {
+        let data = super::app_icon();
+        std::fs::write("../../target/icon_preview.rgba", &data.rgba).unwrap();
+    }
 }
 
 /// 识别失败时给出可操作的处理指引；无法归类时返回 `None`。

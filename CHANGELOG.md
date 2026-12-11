@@ -25,7 +25,14 @@
 - **日志系统**：`tracing` + `tracing-subscriber` 全局接入（engine 的 tracing 输出统一落盘）；`%APPDATA%\FeatherOCR\logs\featherocr.log` 按大小轮转（8 MB × 保留 5 个，含单测验证）；panic hook 写日志；`RUST_LOG` 控制级别；屏蔽 ORT 图优化 INFO 噪音（保留 dll 版本兼容性等关键信息）；替代散落的 `eprintln!`
 - **版本更新机制**：更新源协议（`latest.json`：version/notes/zip/sha256）支持 HTTP(S) 与本地路径/UNC；检查→下载→SHA256 校验→ZIP 解压暂存→`apply-update.bat` 自动替换并重启（等旧进程退出、强杀兜底）；设置页「软件更新」卡片（当前版本/检查/下载更新/更新源配置/启动自动检查）；安全设计——只触碰程序目录、不读配置与日志、校验失败拒绝安装、网络失败静默降级
 
+### Changed
+- 应用图标重绘：蓝到靛蓝对角渐变圆角底 + 白色羽毛（羽枝与羽轴）+ 四角取景框角标，仍为程序化绘制，窗口与托盘共用，不增加资源与内存
+- `tools/package.ps1`：清理发行目录前自动结束从该目录启动的实例，避免托盘常驻进程占用 exe 导致「拒绝访问」
+
 ### Fixed
+- **托盘常驻内存偏高**（用户反馈 11.9 MB）：启动预热（加载→卸载模型）后 ORT/模型触碰过的页一直留在工作集，托盘阶段从不修剪——实测预热后常驻 38 MB 工作集 / 16.5 MB 私有工作集。现在预热卸载、空闲卸载后由托盘消息泵在空闲时调用 `EmptyWorkingSet`（`tray_loop::request_trim`，GUI 阶段的请求延后到回托盘再执行，避免开窗时缺页卡顿）：托盘常驻 **0.1 MB 工作集 / 0.1 MB 私有工作集**，关窗回托盘 0.6 / 0.2 MB（私有提交约 20 MB 不变，为 ORT 运行时惰性保留）
+- **界面滚轮滚动发黏、不跟手**（用户反馈）：实测帧率稳定（144 Hz、帧间隔 ≤9 ms、`App::ui` 每帧仅 0.3 ms，关 vsync 每帧总耗时约 1 ms），问题在 egui 对 Windows 行式滚轮的默认处理（每格 40 pt、0.1 s 指数平滑）。新增 `wheel.rs` 在 `raw_input_hook` 接管：每格 60 pt、约 100 ms 走完 90%（高刷屏上是连续缓动而不是一步跳），平滑尾巴结束即停止重绘；Ctrl+滚轮缩放与触控板像素事件保持 egui 原样
+- 调试开关：`FEATHEROCR_FRAME_STATS=1` 每秒记录帧耗时（总 CPU / `App::ui` / 最大帧间隔）到日志；`FEATHEROCR_SHOW_ON_START=settings` 启动直接打开设置页；`FEATHEROCR_NO_VSYNC=1` 关闭垂直同步（区分真实绘制开销与驱动等待 vsync）
 - **选区内容识别不出来**（用户实测反馈）：`crop_frozen` 用 `GetDIBits` 的 `StartScan` 从中间行读选区——该参数对 top-down DIB 的行序语义与预期不符，读到错误位置的行（识别"成功"但内容为空，剪贴板因空文本不复制）。改为整幅读取 + 内存裁剪（与 grab_region 相同的已验证用法）；`--demo-confirm` 实测：真实裁剪 → OCR 出精确文本 → 剪贴板内容一致
 - **选区覆盖层闪烁与选区被涂白**（用户实测反馈）：窗口类背景白刷子每帧白底擦除（改 `NULL_BRUSH` + `WM_ERASEBKGND` 返回 1）；窗口 DC 分步直绘中间态可见（改全帧内存合成双缓冲）；GDI `Rectangle()` 用当前画刷填充矩形内部把选区内容涂白（画边框前选 `NULL_BRUSH`）；边框 1px 白笔改 2px 青色
 - 移除选区左上角的"宽×高"像素尺寸标签（用户反馈不需要）

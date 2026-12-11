@@ -12,6 +12,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -62,6 +63,18 @@ pub fn wake() {
         // SetEvent 可从任意线程调用。
         let _ = unsafe { SetEvent(handle) };
     }
+}
+
+/// 待处理的工作集修剪请求（预热卸载 / 空闲卸载后置位，托盘阶段空闲时执行）。
+static TRIM_REQUEST: AtomicBool = AtomicBool::new(false);
+
+/// 请求在托盘阶段进入等待前修剪工作集，并唤醒消息泵。
+/// 模型加载→卸载后，ORT/模型触碰过的页仍计入工作集（实测预热后托盘常驻
+/// 38 MB 工作集 / 16.5 MB 私有工作集，外部修剪后 0.1 MB）。只在托盘阶段执行，
+/// GUI 阶段置位的请求留到回托盘时处理，避免窗口打开时引发缺页卡顿。
+pub fn request_trim() {
+    TRIM_REQUEST.store(true, Ordering::Release);
+    wake();
 }
 
 /// 阻塞等待工作：唤醒事件置位、Win32 消息到达或超时（`None` = 无限等待）。
@@ -119,6 +132,9 @@ pub fn run(ctrl: &Shared, tray: &Mutex<Option<TrayIcon>>) -> TrayOutcome {
         }
         if ctrl.take_window_request() {
             return TrayOutcome::ShowWindow;
+        }
+        if TRIM_REQUEST.swap(false, Ordering::AcqRel) {
+            crate::trim_working_set();
         }
         wait_for_work(ctrl.tooltip_timeout());
     }

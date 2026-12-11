@@ -202,6 +202,8 @@ fn run(
             Ok(()) => {
                 engine.unload();
                 tracing::debug!("预热完成（已卸载），模型页留在文件缓存");
+                // 预热触碰过的页不会自动离开工作集：请求托盘阶段修剪
+                crate::tray_loop::request_trim();
             }
             Err(e) => tracing::warn!("预热失败（首次识别时再加载）：{e}"),
         }
@@ -254,7 +256,8 @@ fn run(
                 {
                     engine.unload();
                     let _ = tx.send(WorkerEvent::Unloaded);
-                    crate::tray_loop::wake();
+                    // 卸载后修剪工作集（内部会唤醒消息泵处理 Unloaded 事件）
+                    crate::tray_loop::request_trim();
                     last_work = None;
                 }
             }

@@ -735,6 +735,7 @@ pub struct FeatherApp {
 
 impl FeatherApp {
     pub fn new(ctrl: Shared, auto_close_at: Option<Instant>) -> Self {
+        crate::wheel::reset();
         Self {
             ctrl,
             auto_close_at,
@@ -1608,7 +1609,8 @@ impl FeatherApp {
 }
 
 impl eframe::App for FeatherApp {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        crate::frame_stats::record(frame.info().cpu_usage);
         self.ctrl.drain_hotkey();
         self.ctrl.drain_worker();
         self.ctrl.drain_ctrl();
@@ -1631,7 +1633,26 @@ impl eframe::App for FeatherApp {
         ctx.request_repaint_after(Duration::from_millis(250));
     }
 
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        crate::wheel::hook(ctx, raw_input);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let t0 = crate::frame_stats::enabled().then(Instant::now);
+        self.ui_body(ui);
+        if let Some(t0) = t0 {
+            crate::frame_stats::record_ui(t0.elapsed());
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.flush_pending_saves();
+        let _ = self.ctrl.save_config();
+    }
+}
+
+impl FeatherApp {
+    fn ui_body(&mut self, ui: &mut egui::Ui) {
         let panel =
             egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::symmetric(18, 14));
         egui::CentralPanel::default().frame(panel).show(ui, |ui| {
@@ -1689,10 +1710,5 @@ impl eframe::App for FeatherApp {
                 View::Settings => self.ui_settings(ui),
             }
         });
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.flush_pending_saves();
-        let _ = self.ctrl.save_config();
     }
 }

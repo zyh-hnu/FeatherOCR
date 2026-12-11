@@ -45,6 +45,10 @@ foreach ($f in @(
 }
 
 # ---- 组装 ----
+# 正在运行的 exe 无法删除：先结束从 dist 目录启动的实例（托盘常驻进程会占用文件）
+Get-Process featherocr-app -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -and $_.Path.StartsWith($stage, [System.StringComparison]::OrdinalIgnoreCase) } |
+    ForEach-Object { Write-Host "[stop] 结束占用发行目录的进程 $($_.Id)"; Stop-Process -Id $_.Id -Force; $_.WaitForExit(5000) | Out-Null }
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path (Join-Path $stage 'models') | Out-Null
 Copy-Item $exe $stage
