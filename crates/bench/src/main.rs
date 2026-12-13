@@ -73,8 +73,8 @@ struct Args {
     /// 单字符框置信度过滤阈值（0 = 关闭；默认 0.80，用于过滤图标误检）
     #[arg(long, default_value_t = 0.80)]
     single_char_min_conf: f32,
-    /// 多字符框置信度过滤阈值（0 = 关闭；默认 0.50，用于过滤噪声合并框）
-    #[arg(long, default_value_t = 0.50)]
+    /// 多字符框置信度过滤阈值（0 = 关闭；默认 0.70，与引擎默认一致，用于过滤噪声合并框）
+    #[arg(long, default_value_t = 0.70)]
     multi_char_min_conf: f32,
     /// 关闭中西文边界补空格（默认开启，用于对比）
     #[arg(long)]
@@ -88,8 +88,8 @@ struct Args {
     /// 识别单批像素预算（N×W×48，默认 250000；越小峰值内存越低）
     #[arg(long)]
     rec_pixel_budget: Option<usize>,
-    /// 文本框外扩比例
-    #[arg(long, default_value_t = 1.5)]
+    /// 文本框外扩比例（与引擎默认一致）
+    #[arg(long, default_value_t = 1.2)]
     unclip: f32,
     /// 图优化级别，默认 Extended
     #[arg(long)]
