@@ -20,6 +20,15 @@ use crate::worker::Trigger;
 
 const POLL: Duration = Duration::from_millis(800);
 
+/// 剪贴板图片的像素上限（2000 万 ≈ 双 4K 屏）。超过的图（如 8K 画布）直接跳过：
+/// RGBA→BGRA 转换还要再占一份同样大小的内存，识别本身也只会更慢、更占内存。
+const MAX_CLIPBOARD_PIXELS: u64 = 20_000_000;
+
+/// 图片像素数是否在自动识别的上限内。
+fn within_pixel_limit(width: u32, height: u32) -> bool {
+    u64::from(width) * u64::from(height) <= MAX_CLIPBOARD_PIXELS
+}
+
 /// 监视线程是否在运行（防重复启动）。
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -77,6 +86,10 @@ fn run(ctrl: &Arc<Controller>) {
         // 剪贴板里是文本 / 文件等非图片内容时 get_image 返回 Err，直接略过
         let Ok(img) = clipboard.get_image() else { continue };
         let (w, h) = (img.width as u32, img.height as u32);
+        if !within_pixel_limit(w, h) {
+            tracing::info!("剪贴板图片 {w}x{h} 超过自动识别的像素上限，已跳过");
+            continue;
+        }
         if let Some(frame) = rgba_to_frame(w, h, &img.bytes) {
             tracing::debug!("剪贴板出现图片 {w}x{h}，开始识别");
             ctrl.submit_frame(frame, Trigger::Clipboard);
@@ -94,6 +107,14 @@ mod tests {
         let frame = rgba_to_frame(2, 1, &rgba).unwrap();
         assert_eq!((frame.width, frame.height, frame.stride), (2, 1, 8));
         assert_eq!(frame.bgra, vec![3, 2, 1, 255, 30, 20, 10, 128]);
+    }
+
+    #[test]
+    fn pixel_limit_allows_4k_and_rejects_8k() {
+        assert!(within_pixel_limit(3840, 2160));
+        assert!(within_pixel_limit(7680, 2160), "双 4K 并排应放行");
+        assert!(!within_pixel_limit(7680, 4320), "8K 应被拦截");
+        assert!(!within_pixel_limit(u32::MAX, u32::MAX), "乘法不能溢出");
     }
 
     #[test]

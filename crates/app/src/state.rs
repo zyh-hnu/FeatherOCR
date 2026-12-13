@@ -363,6 +363,14 @@ impl Controller {
         }
     }
 
+    /// 识别结果要弹窗展示时：若窗口当前停在设置页，切到结果页，否则弹出后用户看到的仍是设置。
+    fn show_result_view(&self) {
+        let mut view = self.view.lock_or_recover();
+        if matches!(*view, View::Settings) {
+            *view = View::Result;
+        }
+    }
+
     /// 处理 OCR 工作线程事件。
     pub fn handle_worker(&self, event: WorkerEvent) {
         match event {
@@ -407,9 +415,13 @@ impl Controller {
                             let cfg = self.config.lock_or_recover();
                             (cfg.auto_copy, cfg.silent_small)
                         };
-                        let do_copy = self.silent || auto_copy;
+                        // 剪贴板触发的识别不覆写剪贴板：用户刚复制的很可能是要发给别人的图片，
+                        // 结果在窗口里手动复制；同时不走静默分支（否则既不复制又不弹窗，结果就丢了）。
+                        let from_clipboard = matches!(meta.trigger, Trigger::Clipboard);
+                        let do_copy = self.silent || (auto_copy && !from_clipboard);
                         let mut copied = false;
-                        let silence = self.silent || (silent_small && auto_copy && small);
+                        let silence =
+                            self.silent || (silent_small && auto_copy && small && !from_clipboard);
                         let display = if silence { "silent" } else { "window" };
                         let trimmed = text.trim();
                         if do_copy && !trimmed.is_empty() {
@@ -470,6 +482,7 @@ impl Controller {
                                 self.set_quit();
                             }
                         } else {
+                            self.show_result_view();
                             self.request_window();
                         }
                         serde_json::json!({
@@ -513,6 +526,7 @@ impl Controller {
                             self.set_exit_code(1);
                             self.set_quit();
                         } else {
+                            self.show_result_view();
                             self.request_window();
                         }
                         serde_json::json!({

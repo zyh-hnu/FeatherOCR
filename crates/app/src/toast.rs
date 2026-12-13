@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Gdi::{
     PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
     GetMessageW, HWND_TOPMOST, KillTimer, LWA_ALPHA, MSG, PostMessageW, PostQuitMessage,
@@ -55,6 +55,8 @@ thread_local! {
     static FONT: Cell<isize> = const { Cell::new(0) };
     /// 浮标左上角位置（首次显示时按鼠标位置确定，更新文字时保持不动）。
     static POS: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+    /// 本浮标所在显示器的有效 DPI（0 = 尚未确定，退回系统 DPI）。创建窗口前按鼠标位置确定。
+    static DPI: Cell<u32> = const { Cell::new(0) };
 }
 
 fn lock() -> std::sync::MutexGuard<'static, Inner> {
@@ -102,10 +104,30 @@ fn thread_main() {
     }
 }
 
+/// 鼠标所在显示器的有效 DPI；查询失败时退回系统 DPI。
+fn dpi_at_cursor() -> u32 {
+    // SAFETY: 只读查询；输出参数指向本栈变量，显示器句柄由系统按坐标返回（NEAREST 不会为空）。
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let (mut dx, mut dy) = (0u32, 0u32);
+        if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0 {
+            dx
+        } else {
+            GetDpiForSystem()
+        }
+    }
+}
+
+/// 按本浮标所在显示器的 DPI 缩放（混合 DPI 下副屏的字号、边距随之变化）。
 fn scale(v: i32) -> i32 {
-    // SAFETY: 无参数的只读查询。
-    let dpi = unsafe { GetDpiForSystem() } as i32;
-    v * dpi.max(96) / 96
+    let mut dpi = DPI.with(Cell::get);
+    if dpi == 0 {
+        // SAFETY: 无参数的只读查询。
+        dpi = unsafe { GetDpiForSystem() };
+    }
+    v * (dpi as i32).max(96) / 96
 }
 
 /// 创建窗口、跑消息循环直到销毁。
@@ -149,6 +171,8 @@ fn run_once() {
             s.pending = false;
             (s.text.clone(), s.ttl_ms)
         };
+        // 字体与尺寸都依赖 DPI：必须在创建字体、计算窗口大小之前按鼠标所在显示器确定
+        DPI.with(|d| d.set(dpi_at_cursor()));
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 235, LWA_ALPHA);
         let font = CreateFontW(
             -scale(15),
