@@ -149,7 +149,7 @@ impl Controller {
             "就绪 · 命令行静默模式".into()
         } else {
             match &registered {
-                Some(text) => format!("就绪 · 按 {text} 截图"),
+                Some(text) => format!("就绪 · 按 {} 截图", crate::hotkey::pretty(text)),
                 None => "就绪 · 快捷键注册失败（候选均被占用），请用托盘菜单截图".into(),
             }
         };
@@ -628,7 +628,7 @@ impl Controller {
             .lock()
             .unwrap()
             .clone()
-            .map(|t| format!("FeatherOCR · {t} 截图"))
+            .map(|t| format!("FeatherOCR · {} 截图", crate::hotkey::pretty(&t)))
             .unwrap_or_else(|| "FeatherOCR · 托盘菜单截图".into())
     }
 

@@ -19,6 +19,31 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, TranslateMessage,
 };
 
+/// 把 global-hotkey 的内部写法（`control+alt+KeyS`）转成用户习惯的显示形式（`Ctrl+Alt+S`）。
+pub fn pretty(text: &str) -> String {
+    text.split('+')
+        .map(|part| {
+            let p = part.trim();
+            match p.to_ascii_lowercase().as_str() {
+                "control" | "ctrl" => "Ctrl".to_owned(),
+                "alt" | "option" => "Alt".to_owned(),
+                "shift" => "Shift".to_owned(),
+                "super" | "meta" | "win" => "Win".to_owned(),
+                _ => {
+                    if let Some(k) = p.strip_prefix("Key").filter(|k| k.len() == 1) {
+                        k.to_ascii_uppercase()
+                    } else if let Some(d) = p.strip_prefix("Digit").filter(|d| d.len() == 1) {
+                        d.to_owned()
+                    } else {
+                        p.to_owned()
+                    }
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 /// 启动快捷键线程。返回 `Some(实际注册成功的快捷键字符串)`；
 /// `None` 表示初始化失败或所有候选快捷键都被占用（此时只能用托盘菜单截图）。
 /// 事件发出后调 `tray_loop::wake()` 唤醒托盘消息泵；GUI 阶段由 250ms Tick 排空。
@@ -78,4 +103,22 @@ pub fn spawn(configured: &str, tx: Sender<()>) -> Result<Option<String>> {
     })?;
 
     Ok(id_rx.recv_timeout(Duration::from_secs(3)).unwrap_or(None))
+}
+
+#[cfg(test)]
+mod pretty_tests {
+    use super::pretty;
+
+    #[test]
+    fn pretty_converts_internal_names() {
+        assert_eq!(pretty("control+alt+KeyS"), "Ctrl+Alt+S");
+        assert_eq!(pretty("shift+super+Digit1"), "Shift+Win+1");
+    }
+
+    #[test]
+    fn pretty_keeps_already_friendly_and_function_keys() {
+        assert_eq!(pretty("Ctrl+Alt+F9"), "Ctrl+Alt+F9");
+        assert_eq!(pretty("F9"), "F9");
+        assert_eq!(pretty(""), "");
+    }
 }

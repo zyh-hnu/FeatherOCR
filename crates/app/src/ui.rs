@@ -267,7 +267,7 @@ fn tray_hide_button(ui: &mut egui::Ui) -> bool {
             egui::pos2(rect.left() + pad_x + icon_w + gap, rect.center().y - galley.size().y * 0.5);
         p.galley(text_pos, galley, icon_color);
     }
-    resp.on_hover_text("关闭窗口并保留托盘后台运行")
+    resp.on_hover_text("关闭窗口并保留托盘后台运行（Esc）")
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
 }
@@ -829,6 +829,15 @@ impl FeatherApp {
 
         // ---- 识别结果编辑区（单层边框卡片 + 无内框 TextEdit，告别嵌套双框）----
         let editor_h = (ui.available_height() - 48.0).max(140.0);
+        let hint = match self.ctrl.hotkey_text.lock().unwrap().as_deref() {
+            Some(k) if !k.is_empty() => {
+                format!(
+                    "按 {} 截图取字；识别结果会显示在这里，支持直接编辑与选中复制",
+                    crate::hotkey::pretty(k)
+                )
+            }
+            _ => "识别结果会显示在这里，支持直接编辑与选中复制".to_owned(),
+        };
         let mut text = self.ctrl.result.lock().unwrap().clone();
         let has_text = !text.is_empty();
         let char_count = text.chars().count();
@@ -867,7 +876,7 @@ impl FeatherApp {
                                 .desired_rows(rows)
                                 .desired_width(f32::INFINITY)
                                 .font(egui::FontId::new(15.0, egui::FontFamily::Proportional))
-                                .hint_text("识别结果会显示在这里，支持直接编辑与选中复制"),
+                                .hint_text(hint.as_str()),
                         );
                         text_changed = resp.changed();
                     },
@@ -993,7 +1002,7 @@ impl FeatherApp {
                     ui.add_space(8.0);
                     match &hotkey {
                         Some(k) => {
-                            ui.label(format!("当前生效的全局快捷键：{k}"));
+                            ui.label(format!("当前生效的全局快捷键：{}", crate::hotkey::pretty(k)));
                             ui.add_space(6.0);
                             ui.label(
                                 egui::RichText::new(
@@ -1627,6 +1636,14 @@ impl eframe::App for FeatherApp {
         {
             self.auto_close_at = None;
             eprintln!("FEATHEROCR_BENCH 自动关闭结果窗口");
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        // Esc 关闭窗口回到托盘：仅在没有输入控件获得焦点、且不在首次引导时生效
+        // （文本框里按 Esc 只是让它失焦，第二次 Esc 才关窗）。
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && ctx.memory(|m| m.focused().is_none())
+            && *self.ctrl.view.lock().unwrap() != View::Onboarding
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         // 窗口失焦时也能及时响应托盘菜单/快捷键
