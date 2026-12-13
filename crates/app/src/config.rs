@@ -48,6 +48,8 @@ pub struct Config {
     pub theme: String,
     /// 自动识别剪贴板里新出现的图片（轮询剪贴板序号，默认关闭）。
     pub clipboard_ocr: bool,
+    /// 剪贴板图片识别后是否把文字写回剪贴板（默认关闭：避免覆盖用户刚复制、要发给别人的图片）。
+    pub clipboard_auto_copy: bool,
 }
 
 impl Default for Config {
@@ -73,6 +75,7 @@ impl Default for Config {
             onboarded: false,
             theme: "auto".into(),
             clipboard_ocr: false,
+            clipboard_auto_copy: false,
         }
     }
 }
@@ -126,6 +129,7 @@ mod tests {
         assert!(!c.auto_check_update, "自动检查默认关闭");
         assert_eq!(c.theme, "auto", "主题默认跟随系统");
         assert!(!c.clipboard_ocr, "剪贴板监视默认关闭（避免意外轮询）");
+        assert!(!c.clipboard_auto_copy, "剪贴板识别默认不写回剪贴板（不覆盖图片）");
     }
 
     #[test]
@@ -144,5 +148,6 @@ mod tests {
         assert_eq!(back.hotkey, "Ctrl+Alt+A");
         assert_eq!(back.theme, "auto");
         assert!(!back.clipboard_ocr);
+        assert!(!back.clipboard_auto_copy);
     }
 }

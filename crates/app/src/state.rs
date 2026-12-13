@@ -411,17 +411,18 @@ impl Controller {
                         // - 命令行静默（--silent）：总静默，且强制复制；
                         // - 小选区静默（自适应展示）：仅当开启且自动复制开启、且选区小/文字少。
                         let small = is_small(meta.w, meta.h, chars);
-                        let (auto_copy, silent_small) = {
+                        let (auto_copy, silent_small, clipboard_auto_copy) = {
                             let cfg = self.config.lock_or_recover();
-                            (cfg.auto_copy, cfg.silent_small)
+                            (cfg.auto_copy, cfg.silent_small, cfg.clipboard_auto_copy)
                         };
                         // 剪贴板触发的识别不覆写剪贴板：用户刚复制的很可能是要发给别人的图片，
                         // 结果在窗口里手动复制；同时不走静默分支（否则既不复制又不弹窗，结果就丢了）。
                         let from_clipboard = matches!(meta.trigger, Trigger::Clipboard);
-                        let do_copy = self.silent || (auto_copy && !from_clipboard);
+                        // 剪贴板触发时需用户在设置里明确开启「识别后写回剪贴板」才复制
+                        let copy_allowed = auto_copy && (!from_clipboard || clipboard_auto_copy);
+                        let do_copy = self.silent || copy_allowed;
                         let mut copied = false;
-                        let silence =
-                            self.silent || (silent_small && auto_copy && small && !from_clipboard);
+                        let silence = self.silent || (silent_small && copy_allowed && small);
                         let display = if silence { "silent" } else { "window" };
                         let trimmed = text.trim();
                         if do_copy && !trimmed.is_empty() {

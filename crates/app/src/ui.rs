@@ -1116,6 +1116,7 @@ impl FeatherApp {
             mut usage_log,
             mut theme,
             mut clipboard_ocr,
+            mut clipboard_auto_copy,
             mut provider,
             mut idle_unload_secs,
             mut update_url,
@@ -1133,6 +1134,7 @@ impl FeatherApp {
                 c.usage_log,
                 c.theme.clone(),
                 c.clipboard_ocr,
+                c.clipboard_auto_copy,
                 c.provider.clone(),
                 c.idle_unload_secs,
                 c.update_url.clone(),
@@ -1150,6 +1152,7 @@ impl FeatherApp {
         let prev_usage_log = usage_log;
         let prev_theme = theme.clone();
         let prev_clip = clipboard_ocr;
+        let prev_clip_copy = clipboard_auto_copy;
         let prev_provider = provider.clone();
         let prev_idle = idle_unload_secs;
         let prev_update_url = update_url.clone();
@@ -1349,6 +1352,14 @@ impl FeatherApp {
                         &mut clipboard_ocr,
                         "自动识别剪贴板图片",
                         "检测到其他应用复制图片后自动识字（约每 0.8 秒检查一次，默认关闭）",
+                    );
+
+                    hairline(ui);
+                    setting_toggle_row(
+                        ui,
+                        &mut clipboard_auto_copy,
+                        "剪贴板图片识别后把文字写回剪贴板",
+                        "默认关闭：避免覆盖你刚复制、准备发给别人的图片；结果可在窗口里手动复制",
                     );
                 });
 
@@ -1594,6 +1605,7 @@ impl FeatherApp {
             || usage_log != prev_usage_log
             || theme != prev_theme
             || clipboard_ocr != prev_clip
+            || clipboard_auto_copy != prev_clip_copy
             || provider != prev_provider
             || auto_check_update != prev_auto_check;
 
@@ -1640,6 +1652,7 @@ impl FeatherApp {
             c.usage_log = usage_log;
             c.theme = theme;
             c.clipboard_ocr = clipboard_ocr;
+            c.clipboard_auto_copy = clipboard_auto_copy;
             c.provider = provider.clone();
             c.idle_unload_secs = idle_unload_secs;
             c.update_url = update_url;
