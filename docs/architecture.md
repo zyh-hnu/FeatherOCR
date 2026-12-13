@@ -78,7 +78,7 @@ main
 
 - 执行提供者：默认 CPU，DirectML 作为可选"高速模式"（ADR 0006）
 - 结果弹窗支持整段选中复制；逐块点击复制留待阶段 3
-- 模型空闲 60 秒后卸载；快捷键默认 `Ctrl+Alt+S`，占用时回退 `Ctrl+Alt+F9` / `F9`
+- 识别引擎运行在子进程（同一 exe 以 `--engine-worker` 启动，stdin/stdout 二进制帧协议），空闲 15 秒后整个子进程退出以归还 ORT 惰性保留的内存；按下快捷键时并行预热；子进程起不来时回退进程内引擎（环境变量 `FEATHEROCR_ENGINE_INPROC=1` 可强制）；快捷键默认 `Ctrl+Alt+S`，占用时回退 `Ctrl+Alt+F9` / `F9`
 
 ## 选区覆盖层坐标系
 
