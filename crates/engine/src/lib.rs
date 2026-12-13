@@ -106,7 +106,9 @@ impl Default for RecognizeOptions {
             rec: RecOptions::default(),
             insert_cjk_spaces: true,
             single_char_min_conf: 0.80,
-            multi_char_min_conf: 0.50,
+            // 真实截图扫描（2026-12-13）：0.50→0.70 配合 unclip 1.2，0.6–0.7 为平台区；
+            // 0.8 在 unclip 1.25 下失稳，取 0.70 留余量。
+            multi_char_min_conf: 0.70,
             // 真实截图扫描（2026-12-11）：2.2/0.95 使 CER_core 0.1337→0.1249、F1_core 0.9581→0.9608
             icon_max_aspect: 2.2,
             icon_min_conf: 0.95,

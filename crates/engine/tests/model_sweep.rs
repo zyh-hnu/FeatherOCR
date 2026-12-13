@@ -171,6 +171,58 @@ fn configs() -> Vec<(String, RecognizeOptions)> {
         o.multi_char_min_conf = 0.0;
         o.det.min_area = 0.0;
     });
+    // 组合网格：检测阈值 × 外扩比例（单项扫描中两者各自有收益）
+    for t in [0.2_f32, 0.25, 0.3] {
+        for u in [1.1_f32, 1.2, 1.3, 1.4] {
+            add(&format!("combo_t{t}_u{u}"), &|o| {
+                o.det.thresh = t;
+                o.det.unclip_ratio = u;
+            });
+        }
+    }
+    // 在 t0.25/u1.3 上叠加其余有收益的单项
+    add("combo_t25u13_multi70", &|o| {
+        o.det.thresh = 0.25;
+        o.det.unclip_ratio = 1.3;
+        o.multi_char_min_conf = 0.70;
+    });
+    add("combo_t25u13_bkt128", &|o| {
+        o.det.thresh = 0.25;
+        o.det.unclip_ratio = 1.3;
+        o.rec.width_bucket = 128;
+    });
+    add("combo_t25u13_icon98", &|o| {
+        o.det.thresh = 0.25;
+        o.det.unclip_ratio = 1.3;
+        o.icon_min_conf = 0.98;
+    });
+    add("combo_t25u13_multi70_bkt128", &|o| {
+        o.det.thresh = 0.25;
+        o.det.unclip_ratio = 1.3;
+        o.multi_char_min_conf = 0.70;
+        o.rec.width_bucket = 128;
+    });
+    // 邻域验证：unclip 1.2 附近 × multi_conf 0.6/0.7/0.8（thresh 保持 0.3）
+    for u in [1.15_f32, 1.2, 1.25] {
+        for m in [0.6_f32, 0.7, 0.8] {
+            add(&format!("nb_u{u}_m{m}"), &|o| {
+                o.det.unclip_ratio = u;
+                o.multi_char_min_conf = m;
+            });
+        }
+    }
+    add("nb_u1.2_m0.7_t0.25", &|o| {
+        o.det.thresh = 0.25;
+        o.det.unclip_ratio = 1.2;
+        o.multi_char_min_conf = 0.7;
+    });
+    add("combo_t25u13_all", &|o| {
+        o.det.thresh = 0.25;
+        o.det.unclip_ratio = 1.3;
+        o.multi_char_min_conf = 0.70;
+        o.rec.width_bucket = 128;
+        o.icon_min_conf = 0.98;
+    });
     v
 }
 

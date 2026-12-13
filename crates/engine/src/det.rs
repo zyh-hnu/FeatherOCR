@@ -52,7 +52,9 @@ impl Default for DetParams {
             limit: SideLimit::Max(1024),
             thresh: 0.3,
             box_thresh: 0.5,
-            unclip_ratio: 1.5,
+            // 真实截图扫描（2026-12-13，21 张，tests/model_sweep.rs）：1.5→1.2 使 CER_core
+            // 0.1264→0.1100、F1_core 0.9614→0.9699；1.15–1.2 为平台区，1.25 起退化。
+            unclip_ratio: 1.2,
             max_candidates: 300,
             min_size: 3.0,
             min_area: 150.0,
