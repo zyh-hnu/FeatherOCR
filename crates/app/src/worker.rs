@@ -18,6 +18,8 @@ pub struct WorkItem {
     pub frame: Frame,
     /// 用户按下快捷键的时刻，用于统计"截图到出字"端到端耗时。
     pub hotkey_at: Instant,
+    /// 提交给识别线程的时刻（用户松手 / 图像送达之后），用于统计「松手→出字」的真实等待。
+    pub submit_at: Instant,
     /// 选区覆盖层耗时（拖拽交互 + 抓屏），来自 SelectionDone。
     pub capture_ms: f32,
     /// 本次识别的触发来源（使用埋点用）。
@@ -66,13 +68,18 @@ pub struct RecognizedMeta {
     /// 选区覆盖层耗时。
     pub capture_ms: f32,
     pub trigger: Trigger,
+    /// 松手等待：提交识别 → 出字（毫秒），不含用户拖选区的时间。
+    pub infer_wait_ms: f32,
+    /// 本次识别之前按键触发了预热时，预热被处理 → 识别被取走的间隔（毫秒）；`None` = 没有预热在前。
+    pub prewarm_lead_ms: Option<f32>,
 }
 
 /// 工作线程 → 界面线程。
 pub enum WorkerEvent {
     Recognized {
         result: anyhow::Result<OcrResult>,
-        /// 从按下快捷键到识别完成的毫秒数。
+        /// 从按下快捷键到识别完成的毫秒数（含用户拖选区与挂机时间，不代表程序响应速度；
+        /// 用户实际等待见 `meta.infer_wait_ms`）。
         end_to_end_ms: f32,
         meta: RecognizedMeta,
     },
@@ -352,6 +359,8 @@ fn run(
         crate::tray_loop::request_trim();
     }
     let mut last_work: Option<Instant> = None;
+    // 最近一次预热请求被处理的时刻（埋点用：判断识别前是否有预热、领先多久）
+    let mut prewarmed_at: Option<Instant> = None;
     loop {
         // 仅在「引擎已占用内存且有最近工作」时才需要定时器（等空闲退出）；
         // 其余情况（未加载 / 不卸载 / 刚卸载）直接阻塞接收，线程零唤醒。
@@ -368,18 +377,33 @@ fn run(
         };
         match received {
             Ok(WorkMsg::Prewarm) => {
+                prewarmed_at = Some(Instant::now());
                 backend.prewarm();
                 last_work = Some(Instant::now());
             }
             Ok(WorkMsg::Item(item)) => {
-                last_work = Some(Instant::now());
+                let picked_up = Instant::now();
+                last_work = Some(picked_up);
+                // 预热属于本次识别的条件：预热在按键之后被处理（剪贴板等不经按键的识别，
+                // hotkey_at 晚于预热，不算）。取走后清空，避免被后续无关识别误认。
+                let prewarm_lead_ms = prewarmed_at
+                    .take()
+                    .filter(|p| item.hotkey_at <= *p)
+                    .map(|p| picked_up.saturating_duration_since(p).as_secs_f32() * 1000.0);
+                let result = backend.recognize(&item.frame, insert_cjk_spaces);
+                let done_at = Instant::now();
+                // 松手等待 = 提交识别 → 出字，不含用户拖选区的时间。
+                let infer_wait_ms =
+                    done_at.saturating_duration_since(item.submit_at).as_secs_f32() * 1000.0;
                 let meta = RecognizedMeta {
                     w: item.frame.width,
                     h: item.frame.height,
                     capture_ms: item.capture_ms,
                     trigger: item.trigger,
+                    infer_wait_ms,
+                    prewarm_lead_ms,
                 };
-                let result = backend.recognize(&item.frame, insert_cjk_spaces);
+                // 按键起算（含拖选区与挂机），仅供参考，不代表程序响应速度。
                 let end_to_end_ms = item.hotkey_at.elapsed().as_secs_f32() * 1000.0;
                 if tx.send(WorkerEvent::Recognized { result, end_to_end_ms, meta }).is_err() {
                     break;
@@ -396,6 +420,7 @@ fn run(
                     // 退出后修剪工作集（内部会唤醒消息泵处理 Unloaded 事件）
                     crate::tray_loop::request_trim();
                     last_work = None;
+                    prewarmed_at = None;
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,

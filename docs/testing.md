@@ -101,9 +101,15 @@ powershell -File tools/test.ps1      # 上面三样 + 模型测试（--ignored�
 - **只记指标不记内容**：耗时、截图尺寸、文本长度/行数/框数、触发来源、各阶段
   耗时（加载/det/rec/后处理）、错误摘要。识别出的文本与屏幕像素一概不落盘。
 - **开关**：设置页"本地使用统计"，默认开启（`config.usage_log`）。
-- **分析**：`powershell -File tools/usage-report.ps1`（`-Days 14` 限时间窗）——
-  输出端到端 p50/p95、分阶段耗时、按面积分桶、冷识别率（空闲卸载是否太勤的依据）、
-  取消率、失败原因 Top、启动耗时分布。
+- **耗时口径**：
+  - `e2e_ms`：按下快捷键 → 出字，**含用户拖选区与挂机时间**，只作参考，不代表程序响应速度。
+  - `capture_ms`：选区交互 + 抓屏（人的操作时间）。
+  - `infer_wait_ms`：松手提交识别 → 出字，**用户实际等待的时间**（新埋点才有；旧埋点用 `e2e_ms - capture_ms` 估算）。
+  - `prewarm_hit`：本次识别之前，按键触发的预热已被识别线程处理（只表示发出过预热，不保证加载已完成；是否仍冷启动看 `loaded`）。
+  - `prewarm_lead_ms`：预热被处理 → 识别被取走的间隔；应不短于模型加载耗时（约 370 ms），否则加载没能完全藏进拖选里。
+- **分析**：`powershell -File tools/usage-report.ps1`（`-Days 14` 限时间窗；`-MaxInteractSec` 设定挂机阈值，默认 600 s；`-IncludeBench` 纳入 bench 自检）——
+  输出松手→出字 p50/p95、分阶段耗时、预热效果、按面积分桶、冷识别率（空闲卸载是否太勤的依据）、
+  取消率、失败原因 Top、启动耗时分布。bench 自检与挂机选区默认不计入耗时统计。
 - 字段定义见 `crates/app/src/telemetry.rs` 与 `tools/usage-report.ps1`。
 
 ## 7. 什么可以不写自动化测试

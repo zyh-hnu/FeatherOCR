@@ -225,7 +225,8 @@ impl Controller {
         *self.error_hint.lock_or_recover() = None;
         *self.status.lock_or_recover() = "识别中…".into();
         self.show_toast("识别中…", 30_000);
-        let item = WorkItem { frame, hotkey_at: Instant::now(), capture_ms: 0.0, trigger };
+        let now = Instant::now();
+        let item = WorkItem { frame, hotkey_at: now, submit_at: now, capture_ms: 0.0, trigger };
         if self.tx_work.send(item).is_err() {
             *self.status.lock_or_recover() = "识别线程已退出".into();
             self.request_window();
@@ -245,6 +246,7 @@ impl Controller {
                     let _ = tx_work.send(WorkItem {
                         frame,
                         hotkey_at: Instant::now(),
+                        submit_at: Instant::now(),
                         capture_ms,
                         trigger: Trigger::Bench,
                     });
@@ -315,7 +317,13 @@ impl Controller {
                 let at = self.hotkey_at.lock_or_recover().take().unwrap_or_else(Instant::now);
                 if self
                     .tx_work
-                    .send(WorkItem { frame, hotkey_at: at, capture_ms, trigger })
+                    .send(WorkItem {
+                        frame,
+                        hotkey_at: at,
+                        submit_at: Instant::now(),
+                        capture_ms,
+                        trigger,
+                    })
                     .is_err()
                 {
                     *self.status.lock_or_recover() = "识别线程已退出".into();
@@ -375,7 +383,12 @@ impl Controller {
     pub fn handle_worker(&self, event: WorkerEvent) {
         match event {
             WorkerEvent::Recognized { result, end_to_end_ms, meta } => {
-                tracing::info!("识别结束：{end_to_end_ms:.0} ms，ok={}", result.is_ok());
+                tracing::info!(
+                    "识别结束：松手→出字 {:.0} ms（按键起 {end_to_end_ms:.0} ms），预热领先 {:?} ms，ok={}",
+                    meta.infer_wait_ms,
+                    meta.prewarm_lead_ms.map(|v| v.round()),
+                    result.is_ok()
+                );
                 // 引导期间（含首启先按快捷键截图）一旦有识别结果，视为已完成引导并切到结果页，
                 // 否则弹出的仍是引导页，用户看不到识别结果。
                 if matches!(*self.view.lock_or_recover(), View::Onboarding) {
@@ -395,8 +408,8 @@ impl Controller {
                     Ok(result) => {
                         let timing = result.timing;
                         *self.timing_text.lock_or_recover() = format!(
-                            "截图→出字 {end_to_end_ms:.0} ms（加载 {:.0} · 检测 {:.0} · 识别 {:.0}）",
-                            timing.load_ms, timing.det_ms, timing.rec_ms
+                            "松手→出字 {:.0} ms（加载 {:.0} · 检测 {:.0} · 识别 {:.0}）",
+                            meta.infer_wait_ms, timing.load_ms, timing.det_ms, timing.rec_ms
                         );
                         let lines = result.text.lines().filter(|l| !l.trim().is_empty()).count();
                         let boxes = result.boxes.len();
@@ -496,6 +509,9 @@ impl Controller {
                             "h": meta.h,
                             "capture_ms": r1(meta.capture_ms),
                             "e2e_ms": r1(end_to_end_ms),
+                            "infer_wait_ms": r1(meta.infer_wait_ms),
+                            "prewarm_hit": meta.prewarm_lead_ms.is_some(),
+                            "prewarm_lead_ms": meta.prewarm_lead_ms.map(r1),
                             "ok": true,
                             "chars": chars,
                             "lines": lines,
@@ -540,6 +556,9 @@ impl Controller {
                             "h": meta.h,
                             "capture_ms": r1(meta.capture_ms),
                             "e2e_ms": r1(end_to_end_ms),
+                            "infer_wait_ms": r1(meta.infer_wait_ms),
+                            "prewarm_hit": meta.prewarm_lead_ms.is_some(),
+                            "prewarm_lead_ms": meta.prewarm_lead_ms.map(r1),
                             "ok": false,
                             "error": msg.lines().next().unwrap_or("")
                                 .chars().take(200).collect::<String>(),
