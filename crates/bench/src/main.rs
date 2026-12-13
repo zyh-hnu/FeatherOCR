@@ -85,6 +85,9 @@ struct Args {
     /// 识别批大小（默认 8）
     #[arg(long)]
     rec_batch: Option<usize>,
+    /// 识别单批像素预算（N×W×48，默认 250000；越小峰值内存越低）
+    #[arg(long)]
+    rec_pixel_budget: Option<usize>,
     /// 文本框外扩比例
     #[arg(long, default_value_t = 1.5)]
     unclip: f32,
@@ -347,6 +350,7 @@ fn main() -> Result<()> {
         rec: RecOptions {
             max_width: args.rec_max_width.unwrap_or(RecOptions::default().max_width),
             batch_size: args.rec_batch.unwrap_or(RecOptions::default().batch_size),
+            pixel_budget: args.rec_pixel_budget.unwrap_or(RecOptions::default().pixel_budget),
             ..RecOptions::default()
         },
         ..RecognizeOptions::default()

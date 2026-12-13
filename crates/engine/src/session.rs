@@ -7,14 +7,16 @@
 //! - 所有内存相关开关集中在 [`SessionTuning`]，供基准测试逐项对比。
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, anyhow};
 use ort::environment::Environment;
 use ort::ep::{DirectML, ExecutionProviderDispatch};
 use ort::session::{Session, builder::GraphOptimizationLevel};
-/// 进程内是否已经加载过 onnxruntime 动态库。
-static DYLIB_READY: AtomicBool = AtomicBool::new(false);
+/// 进程级 ORT 环境。`ort` 的环境全进程只能创建一次（建过之后再 `build()` 一律报错，
+/// 即使旧环境已销毁），所以这里保存一份，之后的 `Runtime::init` 直接克隆（内部是 `Arc`）。
+/// 环境本来就常驻，不增加内存；`Engine` 因此可以安全地反复重建。
+static ENV: Mutex<Option<Environment>> = Mutex::new(None);
 
 /// 推理设备。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -94,24 +96,29 @@ impl Runtime {
     ///   之后同进程内再调用本函数可以传 `None`。
     /// - DirectML 提供者要求 dll 是带 DirectML 支持的版本，否则在加载模型时报错。
     pub fn init(provider: Provider, dll: Option<&Path>, tuning: SessionTuning) -> Result<Self> {
-        let already_loaded = DYLIB_READY.load(Ordering::SeqCst);
-        let result = if already_loaded {
-            ort::init().build()
-        } else {
-            match dll {
-                Some(path) => {
-                    anyhow::ensure!(path.is_file(), "找不到 onnxruntime.dll：{}", path.display());
-                    ort::init_from(path)
-                        .map_err(|e| anyhow!("加载 onnxruntime.dll 失败：{e}"))?
-                        .build()
-                }
-                None => ort::init().build(),
+        let mut slot = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let env = match slot.as_ref() {
+            Some(env) => env.clone(),
+            None => {
+                let result = match dll {
+                    Some(path) => {
+                        anyhow::ensure!(
+                            path.is_file(),
+                            "找不到 onnxruntime.dll：{}",
+                            path.display()
+                        );
+                        ort::init_from(path)
+                            .map_err(|e| anyhow!("加载 onnxruntime.dll 失败：{e}"))?
+                            .build()
+                    }
+                    None => ort::init().build(),
+                };
+                let env = result.map_err(|e| anyhow!("初始化 ONNX Runtime 失败：{e}"))?;
+                *slot = Some(env.clone());
+                env
             }
         };
-        let env = result.map_err(|e| anyhow!("初始化 ONNX Runtime 失败：{e}"))?;
-        if !already_loaded {
-            DYLIB_READY.store(true, Ordering::SeqCst);
-        }
+        drop(slot);
 
         tracing::debug!(provider = provider.as_str(), "ONNX Runtime 环境已就绪");
         Ok(Self { env, provider, tuning })

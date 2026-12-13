@@ -34,8 +34,10 @@ impl Default for RecOptions {
         // 实测（docs/benchmark.md）：上限 320 会把长句压扁，CER 0.41；640 与 480 准确率相近且比 1920 快得多
         // 真实截图扫描（2026-12-11，21 张，tests/model_sweep.rs）：640 会压扁长行，
         // 1280 使 F1_core 0.933→0.958、CER_core 0.177→0.134；1920 仅再好 0.002，不取。
-        // 内存不受影响：批大小由 pixel_budget 限制，单行 1280×48 张量约 0.7 MB。
-        Self { batch_size: 8, width_bucket: 64, max_width: 1280, pixel_budget: 250_000 }
+        // 内存：批大小由 pixel_budget 限制。真实截图扫描（2026-12-13，21 张）：
+        // 预算 250000→61440 使识别峰值私有提交 492→292 MB、工作集 366→257 MB，CER 与耗时不变；
+        // 再降到 30000 无进一步收益。61440 = 一行最大宽度（1280×48），每批至少容纳一整行。
+        Self { batch_size: 8, width_bucket: 64, max_width: 1280, pixel_budget: 61_440 }
     }
 }
 
