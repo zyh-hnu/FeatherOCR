@@ -79,13 +79,13 @@ struct Args {
     /// 关闭中西文边界补空格（默认开启，用于对比）
     #[arg(long)]
     no_cjk_spaces: bool,
-    /// 识别单行最大输入宽度（引擎默认 640，见 docs/decisions/0007-rec-width-640.md）
+    /// 识别单行最大输入宽度（引擎默认 1280，见 docs/benchmark.md；docs/decisions/0007 为早期 640 的历史决策）
     #[arg(long)]
     rec_max_width: Option<u32>,
     /// 识别批大小（默认 8）
     #[arg(long)]
     rec_batch: Option<usize>,
-    /// 识别单批像素预算（N×W×48，默认 250000；越小峰值内存越低）
+    /// 识别单批像素预算（N×W×48，默认 61440，与引擎默认一致；越小峰值内存越低）
     #[arg(long)]
     rec_pixel_budget: Option<usize>,
     /// 文本框外扩比例（与引擎默认一致）

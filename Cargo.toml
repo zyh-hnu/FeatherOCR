@@ -20,8 +20,9 @@ publish = false
 # ort 2.0.0-rc.15 只需 1.92）。CI 的 msrv job 与此对应，修改时同步 .github/workflows/ci.yml。
 [workspace.dependencies]
 # --- 界面 ---
+# 只发行 Windows 版：不开 wayland / x11，避免拉取整套 Linux 窗口系统依赖
 eframe = { version = "0.37", default-features = false, features = [
-    "default_fonts", "glow", "wayland", "x11", "accesskit",
+    "default_fonts", "glow", "accesskit",
 ] }
 egui = "0.37"
 # --- 系统集成 ---
