@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     一键跑全部测试：格式、clippy、单元/集成测试；本机有模型时再跑模型测试与性能测试。
 .DESCRIPTION
@@ -34,8 +34,9 @@ try {
         $models = Test-Path (Join-Path $root 'models\pp-ocrv5-mobile\ch_PP-OCRv5_rec_mobile.onnx')
         $dll = Test-Path (Join-Path $root 'vendor\onnxruntime\cpu\onnxruntime.dll')
         if ($models -and $dll) {
-            Step 'cargo test -p featherocr-engine --release -- --include-ignored（含模型测试与性能）' {
-                cargo test -p featherocr-engine --release -j $jobs -- --include-ignored
+            # 只跑门禁相关目标；model_sweep / model_dump / model_cls_probe 是手动实验（sweep 约 9 分钟），不进门禁
+            Step 'cargo test -p featherocr-engine --release --lib --test model_fixtures --test model_screenshots -- --include-ignored（含模型测试与性能）' {
+                cargo test -p featherocr-engine --release -j $jobs --lib --test model_fixtures --test model_screenshots -- --include-ignored
             }
         } else {
             Write-Host "`n跳过模型测试：models/ 或 vendor/onnxruntime/cpu/onnxruntime.dll 不存在" -ForegroundColor Yellow
