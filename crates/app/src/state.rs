@@ -949,6 +949,8 @@ impl Controller {
                 }
             }
             this.update_busy.store(false, Ordering::SeqCst);
+            // 状态已变：唤醒 GUI 重绘（窗口静置时不再定时轮询）
+            crate::tray_loop::wake();
         });
     }
 
@@ -983,6 +985,7 @@ impl Controller {
                 Ok(()) => {
                     *this.update_state.lock_or_recover() =
                         UpdateState::ReadyToRestart { version: info.version.clone() };
+                    crate::tray_loop::wake();
                     // 触发替换脚本并退出当前进程：脚本按本进程 PID 轮询等待退出，
                     // 超时才强杀，再覆盖并重启。脚本没能启动时不退出，把错误展示给用户。
                     match update::update_root().map(|r| r.join("apply-update.bat")) {
@@ -1009,6 +1012,7 @@ impl Controller {
                 }
             }
             this.update_busy.store(false, Ordering::SeqCst);
+            crate::tray_loop::wake();
         });
     }
 }

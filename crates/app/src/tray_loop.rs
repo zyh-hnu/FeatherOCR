@@ -56,13 +56,26 @@ fn wake_event() -> Option<HANDLE> {
 
 /// 唤醒托盘消息泵：后台线程往 channel 发完事件后调用。
 /// 事件是自动复位的：消息泵不在等待时置位，下一次等待会立即返回，不会丢唤醒。
-/// GUI 阶段调用也无害（只是置位一个无人等待的事件）。
+/// GUI 阶段同时通知已登记的 egui 窗口重绘（见 [`set_gui_context`]），界面不必再定时轮询。
 pub fn wake() {
     if let Some(handle) = wake_event() {
         // SAFETY: handle 是 wake_event 创建且永不关闭的有效事件句柄；
         // SetEvent 可从任意线程调用。
         let _ = unsafe { SetEvent(handle) };
     }
+    if let Some(ctx) = GUI_CTX.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        // egui::Context 可跨线程调用 request_repaint：窗口静置时 UI 线程在事件循环里休眠，
+        // 这里把它唤醒去排空 channel（快捷键 / 选区 / 识别结果 / 更新状态）。
+        ctx.request_repaint();
+    }
+}
+
+/// GUI 阶段登记的 egui 上下文：`wake()` 据此主动请求重绘。
+static GUI_CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
+
+/// 登记（`Some`）或注销（`None`）GUI 窗口的 egui 上下文。窗口创建时登记，销毁后必须注销。
+pub fn set_gui_context(ctx: Option<egui::Context>) {
+    *GUI_CTX.lock().unwrap_or_else(|e| e.into_inner()) = ctx;
 }
 
 /// 待处理的工作集修剪请求（预热卸载 / 空闲卸载后置位，托盘阶段空闲时执行）。
@@ -137,5 +150,29 @@ pub fn run(ctrl: &Shared, tray: &Mutex<Option<TrayIcon>>) -> TrayOutcome {
             crate::trim_working_set();
         }
         wait_for_work(ctrl.tooltip_timeout());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn wake_requests_repaint_of_registered_gui_context() {
+        let ctx = egui::Context::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        ctx.set_request_repaint_callback(move |_| {
+            c.fetch_add(1, Ordering::SeqCst);
+        });
+        set_gui_context(Some(ctx));
+        wake();
+        set_gui_context(None);
+        assert!(calls.load(Ordering::SeqCst) >= 1, "wake 应触发已登记窗口的重绘请求");
+        let before = calls.load(Ordering::SeqCst);
+        wake();
+        assert_eq!(calls.load(Ordering::SeqCst), before, "注销后不应再请求重绘");
     }
 }

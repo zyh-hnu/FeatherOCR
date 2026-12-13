@@ -242,11 +242,13 @@ fn run_gui_session(ctrl: &Shared) -> Result<()> {
         options.glow_options.vsync = false;
     }
     let ctrl = ctrl.clone();
-    eframe::run_native(
+    let result = eframe::run_native(
         "FeatherOCR",
         options,
         Box::new(move |cc| {
             fonts::install(&cc.egui_ctx);
+            // 登记 egui 上下文：后台线程 wake() 时主动请求重绘，窗口静置不再定时轮询
+            tray_loop::set_gui_context(Some(cc.egui_ctx.clone()));
             let theme = ctrl.config.lock_or_recover().theme.clone();
             ui::apply_visuals(&cc.egui_ctx, &theme);
             // 调试自检：窗口打开 1.5 s 后自动关闭（配合 FEATHEROCR_BENCH_ONCE）
@@ -255,8 +257,9 @@ fn run_gui_session(ctrl: &Shared) -> Result<()> {
                 .then(|| Instant::now() + Duration::from_millis(1500));
             Ok(Box::new(ui::FeatherApp::new(ctrl, auto_close_at)) as Box<dyn eframe::App>)
         }),
-    )
-    .map_err(|err| anyhow::anyhow!("界面运行失败：{err}"))
+    );
+    tray_loop::set_gui_context(None);
+    result.map_err(|err| anyhow::anyhow!("界面运行失败：{err}"))
 }
 
 /// 双开提示：弹原生消息框（避免用户以为程序没反应）。

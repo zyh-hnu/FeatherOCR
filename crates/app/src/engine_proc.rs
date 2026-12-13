@@ -15,7 +15,7 @@
 
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use featherocr_capture::Frame;
@@ -24,7 +24,7 @@ use featherocr_engine::{
     Engine, EngineConfig, ModelFiles, OcrResult, Provider, RecognizeOptions, Scratch, TextBox,
     Timing,
 };
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 
 /// 子进程模式的命令行开关。
 pub const FLAG: &str = "--engine-worker";
@@ -42,12 +42,13 @@ const MAX_REPLY_BYTES: usize = 64 << 20;
 // 协议编解码（父子共用，可单测）
 // ======================================================================
 
+/// 请求头；像素读进调用方复用的缓冲，有效长度为 `len`。
 struct Request {
     width: u32,
     height: u32,
     stride: u32,
     insert_cjk_spaces: bool,
-    data: Vec<u8>,
+    len: usize,
 }
 
 fn write_recognize(
@@ -71,7 +72,9 @@ fn write_recognize(
 }
 
 /// 读取 `K_RECOGNIZE` 请求体（类型字节已被调用方读走）。
-fn read_recognize(r: &mut impl Read) -> io::Result<Request> {
+///
+/// 像素读进 `data`（跨请求复用：只在需要更大时才扩容，避免每帧分配/释放整块缓冲）。
+fn read_recognize(r: &mut impl Read, data: &mut Vec<u8>) -> io::Result<Request> {
     let mut head = [0u8; 21];
     r.read_exact(&mut head)?;
     let u32_at = |i: usize| u32::from_le_bytes([head[i], head[i + 1], head[i + 2], head[i + 3]]);
@@ -81,14 +84,17 @@ fn read_recognize(r: &mut impl Read) -> io::Result<Request> {
     if len > MAX_FRAME_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "帧长度异常"));
     }
-    let mut data = vec![0u8; len as usize];
-    r.read_exact(&mut data)?;
+    let len = len as usize;
+    if data.len() < len {
+        data.resize(len, 0);
+    }
+    r.read_exact(&mut data[..len])?;
     Ok(Request {
         width: u32_at(0),
         height: u32_at(4),
         stride: u32_at(8),
         insert_cjk_spaces: head[12] != 0,
-        data,
+        len,
     })
 }
 
@@ -119,66 +125,102 @@ fn read_reply(r: &mut impl Read) -> io::Result<Result<Vec<u8>, String>> {
     })
 }
 
+// 应答载荷的线上格式：用 derive 结构体直接序列化/反序列化，不再先建 `serde_json::Value` 树
+// （每个框原先要多次堆分配）。字段名保持不变，缺省字段按 0 / 空处理（与旧解码一致）。
+
+#[derive(Serialize)]
+struct WireBoxOut<'a> {
+    q: [[f32; 2]; 4],
+    t: &'a str,
+    c: f32,
+}
+
+#[derive(Serialize)]
+struct WireOut<'a> {
+    boxes: Vec<WireBoxOut<'a>>,
+    text: &'a str,
+    timing: WireTiming,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct WireBoxIn {
+    q: [[f32; 2]; 4],
+    t: String,
+    c: f32,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct WireIn {
+    boxes: Vec<WireBoxIn>,
+    text: String,
+    timing: WireTiming,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct WireTiming {
+    loaded: bool,
+    load: f32,
+    det: f32,
+    cls: f32,
+    rec: f32,
+    rec_pre: f32,
+    rec_infer: f32,
+    post: f32,
+    total: f32,
+}
+
 fn encode_result(r: &OcrResult) -> Vec<u8> {
-    let boxes: Vec<Value> = r
-        .boxes
-        .iter()
-        .map(|b| {
-            json!({
-                "q": b.quad.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>(),
-                "t": b.text,
-                "c": b.confidence,
-            })
-        })
-        .collect();
     let t = &r.timing;
-    serde_json::to_vec(&json!({
-        "boxes": boxes,
-        "text": r.text,
-        "timing": {
-            "loaded": t.loaded_models,
-            "load": t.load_ms,
-            "det": t.det_ms,
-            "cls": t.cls_ms,
-            "rec": t.rec_ms,
-            "rec_pre": t.rec_pre_ms,
-            "rec_infer": t.rec_infer_ms,
-            "post": t.post_ms,
-            "total": t.total_ms,
+    let out = WireOut {
+        boxes: r
+            .boxes
+            .iter()
+            .map(|b| WireBoxOut { q: b.quad.map(|p| [p.x, p.y]), t: &b.text, c: b.confidence })
+            .collect(),
+        text: &r.text,
+        timing: WireTiming {
+            loaded: t.loaded_models,
+            load: t.load_ms,
+            det: t.det_ms,
+            cls: t.cls_ms,
+            rec: t.rec_ms,
+            rec_pre: t.rec_pre_ms,
+            rec_infer: t.rec_infer_ms,
+            post: t.post_ms,
+            total: t.total_ms,
         },
-    }))
-    .unwrap_or_default()
+    };
+    serde_json::to_vec(&out).unwrap_or_default()
 }
 
 fn decode_result(payload: &[u8]) -> Result<OcrResult, String> {
-    let v: Value = serde_json::from_slice(payload).map_err(|e| format!("解析识别结果失败：{e}"))?;
-    let f = |v: &Value| v.as_f64().unwrap_or(0.0) as f32;
-    let mut boxes = Vec::new();
-    for b in v["boxes"].as_array().into_iter().flatten() {
-        let mut quad = [Point::new(0.0, 0.0); 4];
-        for (i, pt) in b["q"].as_array().into_iter().flatten().take(4).enumerate() {
-            quad[i] = Point::new(f(&pt[0]), f(&pt[1]));
-        }
-        boxes.push(TextBox {
-            quad,
-            text: b["t"].as_str().unwrap_or("").to_owned(),
-            confidence: f(&b["c"]),
-        });
-    }
-    let t = &v["timing"];
+    let v: WireIn =
+        serde_json::from_slice(payload).map_err(|e| format!("解析识别结果失败：{e}"))?;
+    let t = v.timing;
     Ok(OcrResult {
-        boxes,
-        text: v["text"].as_str().unwrap_or("").to_owned(),
+        boxes: v
+            .boxes
+            .into_iter()
+            .map(|b| TextBox {
+                quad: b.q.map(|[x, y]| Point::new(x, y)),
+                text: b.t,
+                confidence: b.c,
+            })
+            .collect(),
+        text: v.text,
         timing: Timing {
-            loaded_models: t["loaded"].as_bool().unwrap_or(false),
-            load_ms: f(&t["load"]),
-            det_ms: f(&t["det"]),
-            cls_ms: f(&t["cls"]),
-            rec_ms: f(&t["rec"]),
-            rec_pre_ms: f(&t["rec_pre"]),
-            rec_infer_ms: f(&t["rec_infer"]),
-            post_ms: f(&t["post"]),
-            total_ms: f(&t["total"]),
+            loaded_models: t.loaded,
+            load_ms: t.load,
+            det_ms: t.det,
+            cls_ms: t.cls,
+            rec_ms: t.rec,
+            rec_pre_ms: t.rec_pre,
+            rec_infer_ms: t.rec_infer,
+            post_ms: t.post,
+            total_ms: t.total,
         },
     })
 }
@@ -225,6 +267,8 @@ pub fn serve(args: &[String]) -> i32 {
     let mut scratch = Scratch::default();
     let mut input = io::stdin().lock();
     let mut out = io::stdout().lock();
+    // 帧缓冲跨请求复用：只增不减，进程空闲退出时一并归还
+    let mut frame_buf: Vec<u8> = Vec::new();
     loop {
         let mut kind = [0u8; 1];
         if input.read_exact(&mut kind).is_err() {
@@ -233,7 +277,7 @@ pub fn serve(args: &[String]) -> i32 {
         let reply: Result<Vec<u8>, String> = match kind[0] {
             K_LOAD => engine.load(false).map(|()| b"{}".to_vec()).map_err(|e| format!("{e:#}")),
             K_RECOGNIZE => {
-                let Ok(req) = read_recognize(&mut input) else {
+                let Ok(req) = read_recognize(&mut input, &mut frame_buf) else {
                     return 0;
                 };
                 let opts = RecognizeOptions {
@@ -245,7 +289,7 @@ pub fn serve(args: &[String]) -> i32 {
                         req.width,
                         req.height,
                         req.stride,
-                        &req.data,
+                        &frame_buf[..req.len],
                         &opts,
                         &mut scratch,
                     )
@@ -266,11 +310,45 @@ pub fn serve(args: &[String]) -> i32 {
 
 /// 一个运行中的引擎子进程。丢弃即关闭管道并等待其退出（超时强杀）。
 pub struct Remote {
-    child: Child,
+    /// `Drop` 时移交给后台回收线程，所以是 `Option`。
+    child: Option<Child>,
     stdin: Option<ChildStdin>,
     stdout: ChildStdout,
     /// 已发出但尚未读取应答的预热请求数（应答按顺序返回）。
     pending: usize,
+}
+
+/// 把子进程 stderr 转发进日志（`featherocr.log`）：子进程的 panic、ORT / DirectML 初始化
+/// 报错原先被丢弃。读到 EOF（子进程退出）线程自行结束；管道必须一直被读空，否则子进程写满会阻塞。
+fn forward_stderr(stderr: ChildStderr) {
+    const MAX_LOGGED_LINES: usize = 200;
+    let _ = std::thread::Builder::new().name("featherocr-engine-stderr".into()).spawn(move || {
+        use std::io::BufRead;
+        let mut reader = io::BufReader::new(stderr);
+        let mut buf = Vec::new();
+        let mut logged = 0usize;
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if logged >= MAX_LOGGED_LINES {
+                continue;
+            }
+            let line = String::from_utf8_lossy(&buf);
+            let line = line.trim_end();
+            if line.is_empty() {
+                continue;
+            }
+            logged += 1;
+            let shown: String = line.chars().take(2000).collect();
+            tracing::warn!("识别子进程 stderr：{shown}");
+            if logged == MAX_LOGGED_LINES {
+                tracing::warn!("识别子进程 stderr 已记录 {MAX_LOGGED_LINES} 行，后续不再记录");
+            }
+        }
+    });
 }
 
 fn broken() -> io::Error {
@@ -288,7 +366,7 @@ impl Remote {
         if let Some(dll) = &cfg.ort_dll {
             cmd.arg("--ort").arg(dll);
         }
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -300,7 +378,10 @@ impl Remote {
             let _ = child.kill();
             return Err(io::Error::other("无法获取子进程管道"));
         };
-        Ok(Self { child, stdin: Some(stdin), stdout, pending: 0 })
+        if let Some(stderr) = child.stderr.take() {
+            forward_stderr(stderr);
+        }
+        Ok(Self { child: Some(child), stdin: Some(stdin), stdout, pending: 0 })
     }
 
     /// 让子进程开始加载模型（不等待完成）。用于「按下快捷键 → 用户拖选区」期间并行加载。
@@ -344,19 +425,28 @@ impl Remote {
 impl Drop for Remote {
     fn drop(&mut self) {
         self.stdin.take(); // 关闭管道 → 子进程读到 EOF 自行退出
-        let t0 = Instant::now();
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if t0.elapsed() < Duration::from_secs(3) => {
-                    std::thread::sleep(Duration::from_millis(10));
+        let Some(mut child) = self.child.take() else { return };
+        // 回收放到后台线程：驱动卸载卡顿时最多等 3 秒，不能让识别线程陪着阻塞、
+        // 拖慢下一轮预热和识别。超时强杀。
+        let spawned =
+            std::thread::Builder::new().name("featherocr-engine-reap".into()).spawn(move || {
+                let t0 = Instant::now();
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => return,
+                        Ok(None) if t0.elapsed() < Duration::from_secs(3) => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        _ => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return;
+                        }
+                    }
                 }
-                _ => {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
-                    return;
-                }
-            }
+            });
+        if let Err(e) = spawned {
+            tracing::warn!("启动子进程回收线程失败（子进程会因管道关闭自行退出）：{e}");
         }
     }
 }
@@ -415,17 +505,29 @@ mod tests {
         let mut kind = [0u8; 1];
         cur.read_exact(&mut kind).unwrap();
         assert_eq!(kind[0], K_RECOGNIZE);
-        let req = read_recognize(&mut cur).unwrap();
+        let mut buf = Vec::new();
+        let req = read_recognize(&mut cur, &mut buf).unwrap();
         assert_eq!((req.width, req.height, req.stride), (4, 4, 16));
         assert!(req.insert_cjk_spaces);
-        assert_eq!(req.data, data);
+        assert_eq!(&buf[..req.len], &data[..]);
+
+        // 缓冲复用：更小的下一帧不应重新分配，且只读取自己的长度
+        let small: Vec<u8> = (0..16u8).collect();
+        let mut buf2 = Vec::new();
+        write_recognize(&mut buf2, 2, 2, 8, false, &small).unwrap();
+        let mut cur2 = Cursor::new(buf2);
+        cur2.read_exact(&mut kind).unwrap();
+        let cap = buf.capacity();
+        let req2 = read_recognize(&mut cur2, &mut buf).unwrap();
+        assert_eq!(&buf[..req2.len], &small[..]);
+        assert_eq!(buf.capacity(), cap, "更小的帧应复用原缓冲，不重新分配");
     }
 
     #[test]
     fn oversized_frame_is_rejected() {
         let mut head = vec![0u8; 21];
         head[13..21].copy_from_slice(&(MAX_FRAME_BYTES + 1).to_le_bytes());
-        assert!(read_recognize(&mut Cursor::new(head)).is_err());
+        assert!(read_recognize(&mut Cursor::new(head), &mut Vec::new()).is_err());
     }
 
     #[test]
