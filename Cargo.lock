@@ -1292,6 +1292,7 @@ dependencies = [
  "featherocr-capture",
  "featherocr-engine",
  "global-hotkey",
+ "image",
  "memmap2",
  "native-tls",
  "serde",

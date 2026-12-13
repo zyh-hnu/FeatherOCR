@@ -52,3 +52,7 @@ version = "0.1"
 [dependencies.featherocr-capture]
 path = "../capture"
 version = "0.1"
+
+[dev-dependencies]
+# 子进程集成测试读取夹具 PNG
+image.workspace = true
