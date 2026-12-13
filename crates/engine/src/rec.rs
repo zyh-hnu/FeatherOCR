@@ -227,7 +227,7 @@ impl Recognizer {
             let timesteps = probs.len() / (n * classes);
             for (k, &i) in chunk.iter().enumerate() {
                 let row = &probs[k * timesteps * classes..(k + 1) * timesteps * classes];
-                let (text, confidence) = self.decoder.decode(row, timesteps, classes);
+                let (text, confidence) = self.decoder.try_decode(row, timesteps, classes)?;
                 results[i] = Some(RecLine { text, confidence });
             }
             Ok(())

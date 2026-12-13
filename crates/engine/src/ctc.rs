@@ -44,9 +44,19 @@ impl Decoder {
     /// 置信度 = 被保留标签的概率均值（每个 run 取首个时间步的概率，概率先 clamp 到 ≥ 1e-6）；
     /// 没有任何字符时置信度为 0.0。
     pub fn decode(&self, probs: &[f32], timesteps: usize, classes: usize) -> (String, f32) {
-        assert_eq!(
-            probs.len(),
-            timesteps * classes,
+        self.try_decode(probs, timesteps, classes).expect("CTC 解码输入非法")
+    }
+
+    /// 同 [`Self::decode`]，但输入非法（长度不符 / 某个时间步没有有限的最大概率）时返回 `Err`，
+    /// 不 panic。引擎热路径用它：推理后端（如 DirectML）吐出异常值时只让这次识别失败，不击穿进程。
+    pub fn try_decode(
+        &self,
+        probs: &[f32],
+        timesteps: usize,
+        classes: usize,
+    ) -> anyhow::Result<(String, f32)> {
+        anyhow::ensure!(
+            timesteps.checked_mul(classes) == Some(probs.len()),
             "概率切片长度 {} 不等于 {timesteps} * {classes}",
             probs.len()
         );
@@ -59,12 +69,14 @@ impl Decoder {
             let mut best = 0usize;
             let mut best_p = f32::NEG_INFINITY;
             for (c, &p) in row.iter().enumerate() {
-                assert!(p.is_finite(), "概率出现非有限值（t={t}, c={c}）");
                 if p > best_p {
                     best_p = p;
                     best = c;
                 }
             }
+            // 内层循环不再逐类判断（利于编译器优化）；每个时间步只查一次最大值：
+            // 全是 NaN 时 best_p 保持 -inf，出现 +inf 时 best_p 为 inf，两种都视为非法。
+            anyhow::ensure!(best_p.is_finite(), "概率出现非有限值（t={t}）");
             if best != 0 && best != prev {
                 out.push_str(self.label(best));
                 confidence += best_p.max(1e-6);
@@ -72,7 +84,7 @@ impl Decoder {
             }
             prev = best;
         }
-        (out, if kept == 0 { 0.0 } else { confidence / kept as f32 })
+        Ok((out, if kept == 0 { 0.0 } else { confidence / kept as f32 }))
     }
 }
 
@@ -189,7 +201,18 @@ mod tests {
     #[test]
     #[should_panic(expected = "非有限值")]
     fn decode_nan_panics() {
-        Decoder::from_dict_text("a", false).decode(&[f32::NAN, 0.5], 1, 2);
+        Decoder::from_dict_text("a", false).decode(&[f32::NAN, f32::NAN], 1, 2);
+    }
+
+    #[test]
+    fn try_decode_returns_err_instead_of_panicking() {
+        let d = Decoder::from_dict_text("a", false);
+        assert!(d.try_decode(&[f32::NAN, f32::NAN], 1, 2).is_err(), "整步全 NaN");
+        assert!(d.try_decode(&[f32::INFINITY, 0.5], 1, 2).is_err(), "出现 +inf");
+        assert!(d.try_decode(&[0.5, 0.5], 2, 2).is_err(), "长度不符");
+        assert!(d.try_decode(&[0.5], usize::MAX, 2).is_err(), "乘法溢出也不 panic");
+        // 非最大值位置上的 NaN 不影响 argmax，不当作错误。
+        assert_eq!(d.try_decode(&[f32::NAN, 0.9], 1, 2).unwrap().0, "a");
     }
 
     #[test]

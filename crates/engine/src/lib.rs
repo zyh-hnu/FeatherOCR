@@ -210,8 +210,9 @@ impl Default for Scratch {
     }
 }
 
-/// 小图判定：像素数小于该值时在检测前四周留白（约 0.1 MP）。
-const SMALL_IMAGE_PIXELS: u64 = 100_000;
+/// 小图判定：像素数小于该值时在检测前四周留白；0 = 关闭（默认）。
+/// 实测留白对真实截图整体是负收益（平均 CER 0.1374 → 0.1563），启用时建议 100_000（约 0.1 MP）。
+const SMALL_IMAGE_PIXELS: u64 = 0;
 /// 小图四周留白宽度（像素）。
 const SMALL_IMAGE_PAD: u32 = 24;
 /// 整图检出框数不超过该值时视为「用户专门框选了短词」，放宽噪声过滤。
@@ -232,6 +233,17 @@ fn shift_quad(mut q: [geom::Point; 4], d: f32) -> [geom::Point; 4] {
         p.y -= d;
     }
     q
+}
+
+/// 校验 BGRA 缓冲的尺寸、步长与长度。外部调用者可能传入零宽高或长度不足的缓冲：
+/// 在入口统一返回 `Err`，不让下游的断言 / 无符号下溢（如 `s - 1`）panic。
+fn validate_bgra(width: u32, height: u32, stride: u32, len: usize) -> Result<()> {
+    anyhow::ensure!(width > 0 && height > 0, "图像尺寸无效：{width}x{height}");
+    let min_stride = u64::from(width) * 4;
+    anyhow::ensure!(u64::from(stride) >= min_stride, "stride {stride} 小于 width*4 = {min_stride}");
+    let need = u64::from(height - 1) * u64::from(stride) + min_stride;
+    anyhow::ensure!(len as u64 >= need, "BGRA 缓冲长度 {len} 不足，至少需要 {need}");
+    Ok(())
 }
 
 /// OCR 引擎。模型按需加载、可随时卸载。
@@ -355,6 +367,7 @@ impl Engine {
         opts: &RecognizeOptions,
         scratch: &mut Scratch,
     ) -> Result<OcrResult> {
+        validate_bgra(width, height, stride, bgra.len())?;
         imgproc::bgra_to_rgb_into(width, height, stride, bgra, &mut scratch.rgb);
         // 小图会在 recognize_inner 里整体留白后重新检测，预缩小的检测图用不上，直接跳过。
         if small_image_pad(width, height) > 0 {
@@ -539,12 +552,13 @@ mod tests {
     }
 
     #[test]
-    fn small_image_pad_only_for_small_nonempty_images() {
-        assert_eq!(small_image_pad(200, 100), SMALL_IMAGE_PAD, "0.02 MP 是小图");
-        assert_eq!(small_image_pad(1920, 1080), 0, "整屏不留白");
-        assert_eq!(small_image_pad(0, 0), 0, "空图不留白");
-        assert_eq!(small_image_pad(316, 316), SMALL_IMAGE_PAD, "< 100000 像素");
-        assert_eq!(small_image_pad(317, 317), 0, "≥ 100000 像素");
+    fn small_image_pad_disabled_by_default() {
+        // 真实截图扫描（21 张）显示留白让平均 CER 从 0.1374 升到 0.1563，且 320x120 超阈值，
+        // 因此默认关闭（SMALL_IMAGE_PIXELS = 0）。要重新启用，把常量改回 100_000 并恢复断言。
+        assert_eq!(SMALL_IMAGE_PIXELS, 0, "小图留白应默认关闭");
+        for (w, h) in [(200, 100), (316, 316), (317, 317), (1920, 1080), (0, 0)] {
+            assert_eq!(small_image_pad(w, h), 0, "{w}x{h} 不应留白");
+        }
     }
 
     #[test]
@@ -558,6 +572,19 @@ mod tests {
         let s = shift_quad(q, 24.0);
         assert_eq!((s[0].x, s[0].y), (6.0, 16.0));
         assert_eq!((s[2].x, s[2].y), (26.0, 36.0));
+    }
+
+    #[test]
+    fn recognize_bgra_rejects_degenerate_input() {
+        let mut e = Engine::new(EngineConfig::new(std::path::PathBuf::from("no-such-models")));
+        let opts = RecognizeOptions::default();
+        assert!(e.recognize_bgra(0, 0, 0, &[], &opts).is_err(), "0x0");
+        assert!(e.recognize_bgra(0, 10, 0, &[], &opts).is_err(), "零宽");
+        assert!(e.recognize_bgra(10, 0, 40, &[], &opts).is_err(), "零高");
+        assert!(e.recognize_bgra(10, 10, 39, &[0; 400], &opts).is_err(), "stride 过小");
+        assert!(e.recognize_bgra(10, 10, 40, &[0; 100], &opts).is_err(), "缓冲不足");
+        assert!(validate_bgra(10, 10, 40, 400).is_ok());
+        assert!(validate_bgra(u32::MAX, u32::MAX, u32::MAX, 16).is_err(), "乘法不能溢出");
     }
 
     #[test]

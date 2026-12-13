@@ -377,11 +377,16 @@ fn complete_node(nodes: &mut [Node], completed: &mut Vec<usize>, ni: usize) {
             max_nodes.push(ci);
         }
     }
-    let parent = *max_nodes
+    // 极端坐标（NaN / 超大值）下可能没有任何候选父节点：降级挂到根节点 0，节点不丢、不 panic。
+    let parent = max_nodes
         .iter()
-        .max_by(|&&a, &&b| nodes[a].x_right.total_cmp(&nodes[b].x_right))
-        .expect("GapTree: 节点找不到父节点（布局异常）");
-    nodes[parent].children.push(ni);
+        .copied()
+        .max_by(|&a, &b| nodes[a].x_right.total_cmp(&nodes[b].x_right))
+        .unwrap_or(0);
+    // 根节点自身不能挂到自己下面，否则前序遍历会死循环。
+    if parent != ni {
+        nodes[parent].children.push(ni);
+    }
     completed.push(ni);
 }
 
@@ -389,6 +394,19 @@ fn complete_node(nodes: &mut [Node], completed: &mut Vec<usize>, ni: usize) {
 mod tests {
     use super::*;
     use crate::geom::Point;
+
+    #[test]
+    fn reading_order_survives_extreme_coordinates() {
+        let rects = vec![
+            rect(f32::NAN, 10.0, 20.0, 10.0),
+            rect(1e30, -1e30, 20.0, 10.0),
+            rect(5.0, f32::INFINITY, 20.0, 10.0),
+            rect(5.0, 5.0, 20.0, 10.0),
+        ];
+        let mut order = reading_order(&rects);
+        order.sort_unstable();
+        assert_eq!(order, vec![0, 1, 2, 3], "每个框恰好出现一次，不 panic、不丢失");
+    }
 
     fn rect(cx: f32, cy: f32, w: f32, h: f32) -> RotatedRect {
         RotatedRect { center: Point::new(cx, cy), width: w, height: h, angle: 0.0 }
