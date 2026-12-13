@@ -584,7 +584,7 @@ impl Controller {
                     eprintln!(
                         "FEATHEROCR_BENCH gui_unloaded_ws_mb={ws:.1} gui_unloaded_private_mb={pv:.1}"
                     );
-                    let _ = self.save_config();
+                    self.save_config_or_warn();
                     std::process::exit(0);
                 }
                 *self.status.lock_or_recover() = "已卸载模型（空闲）".into();
@@ -632,8 +632,7 @@ impl Controller {
                         .and_then(|s| s.parse::<u64>().ok())
                         .and_then(|seq| {
                             self.recent
-                                .lock()
-                                .unwrap()
+                                .lock_or_recover()
                                 .iter()
                                 .find(|r| r.seq == seq)
                                 .map(|r| r.text.clone())
@@ -687,6 +686,12 @@ impl Controller {
         self.quit.swap(false, Ordering::SeqCst)
     }
 
+    /// 只查看退出标志、不清除。GUI 阶段用它来关窗，把标志留给 `main` 循环的 `take_quit`，
+    /// 否则窗口关闭后程序会退回托盘而不是退出。
+    pub fn quit_requested(&self) -> bool {
+        self.quit.load(Ordering::SeqCst)
+    }
+
     // ---------- 命令行静默模式 ----------
 
     pub fn set_exit_code(&self, code: i32) {
@@ -702,8 +707,7 @@ impl Controller {
     /// 基础 tooltip：实际生效的快捷键。
     pub fn base_tooltip(&self) -> String {
         self.hotkey_text
-            .lock()
-            .unwrap()
+            .lock_or_recover()
             .clone()
             .map(|t| format!("FeatherOCR · {} 截图", crate::hotkey::pretty(&t)))
             .unwrap_or_else(|| "FeatherOCR · 托盘菜单截图".into())
@@ -895,17 +899,42 @@ impl Controller {
         Ok(())
     }
 
+    /// 保存配置，失败只记 warn 日志（界面事件、退出路径等无法向用户上报的场合用）。
+    pub fn save_config_or_warn(&self) {
+        if let Err(e) = self.save_config() {
+            tracing::warn!("保存配置失败：{e:#}");
+        }
+    }
+
     /// 完成首次引导：标记已引导、持久化并跳到结果页。
     pub fn finish_onboarding(&self) {
         {
             let mut cfg = self.config.lock_or_recover();
             cfg.onboarded = true;
-            let _ = cfg.save();
+            if let Err(e) = cfg.save() {
+                tracing::warn!("保存引导状态失败：{e:#}");
+            }
         }
         *self.view.lock_or_recover() = View::Result;
     }
 
     // ---------- 版本更新 ----------
+
+    /// 在命名后台线程里跑更新任务；线程创建失败时复位忙标志并把错误展示给用户
+    /// （与选区线程一致，不用会 panic 的 `thread::spawn`）。
+    fn spawn_update_task(
+        self: &Arc<Self>,
+        name: &str,
+        task: impl FnOnce(Arc<Self>) + Send + 'static,
+    ) {
+        let this = self.clone();
+        if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(move || task(this)) {
+            tracing::warn!("启动后台线程 {name} 失败：{e}");
+            *self.update_state.lock_or_recover() =
+                UpdateState::Error(format!("启动后台线程失败：{e}"));
+            self.update_busy.store(false, Ordering::SeqCst);
+        }
+    }
 
     /// 读取更新源；空则置 Error 并返回 None。
     fn update_base(&self) -> Option<String> {
@@ -933,8 +962,7 @@ impl Controller {
             return;
         };
         *self.update_state.lock_or_recover() = UpdateState::Checking;
-        let this = self.clone();
-        std::thread::spawn(move || {
+        self.spawn_update_task("featherocr-update-check", move |this| {
             match update::check_latest(&base) {
                 CheckOutcome::Available(info) => {
                     tracing::info!("发现新版本 v{}", info.version);
@@ -967,8 +995,7 @@ impl Controller {
             }
         };
         *self.update_state.lock_or_recover() = UpdateState::Downloading;
-        let this = self.clone();
-        std::thread::spawn(move || {
+        self.spawn_update_task("featherocr-update-apply", move |this| {
             let res = (|| -> anyhow::Result<()> {
                 let base = this.config.lock_or_recover().update_url.trim().to_owned();
                 let exe = std::env::current_exe()?;
@@ -980,9 +1007,11 @@ impl Controller {
                     .unwrap_or_else(|| "featherocr-app.exe".into());
                 // 先确认能写安装目录再下载：没权限时 xcopy 会静默失败并拉起旧版，用户毫无提示。
                 update::ensure_dir_writable(&exe_dir)?;
-                let data = update::download_zip(&base, &info)?;
+                // 流式下载到磁盘并边写边校验，整包不进内存；中间 zip 由 fetch_and_stage 清理
                 let root = update::update_root()?;
-                update::unzip_to_stage(&data, &root)?;
+                let stage = update::fetch_and_stage(&base, &info, &root)?;
+                // 覆盖前：确认 stage 里有目标 exe，并备份将被覆盖的旧文件（bat 失败时据此还原）
+                update::prepare_rollback(&stage, &exe_dir, &exe_name, &root)?;
                 update::write_apply_bat(&root, &exe_dir, &exe_name, std::process::id())?;
                 Ok(())
             })();
@@ -995,10 +1024,9 @@ impl Controller {
                     // 超时才强杀，再覆盖并重启。脚本没能启动时不退出，把错误展示给用户。
                     match update::update_root().map(|r| r.join("apply-update.bat")) {
                         Ok(bat) if bat.is_file() => match update::launch_apply_bat(&bat) {
-                            Ok(()) => {
-                                std::thread::sleep(Duration::from_millis(300));
-                                std::process::exit(0);
-                            }
+                            // 走正常退出流程（托盘图标移除、日志/配置 flush、Drop 回收子进程），
+                            // 不用 process::exit。脚本按 PID 轮询等待本进程退出，不需要先 sleep。
+                            Ok(()) => this.set_quit(),
                             Err(e) => {
                                 tracing::warn!("启动更新脚本失败：{e:#}");
                                 *this.update_state.lock_or_recover() =

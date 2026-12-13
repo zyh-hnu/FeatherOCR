@@ -27,6 +27,8 @@ mod logging;
 mod single_instance;
 mod state;
 mod telemetry;
+#[cfg(test)]
+mod test_util;
 mod toast;
 mod tray_loop;
 mod ui;
@@ -57,7 +59,7 @@ fn main() {
             std::process::exit(engine_proc::serve(&args));
         }
     }
-    let _ = *START;
+    LazyLock::force(&START);
     // 命令行模式需要往终端输出；GUI/托盘模式不碰控制台
     if std::env::args().any(|a| matches!(a.as_str(), "--ocr" | "--silent" | "--bench")) {
         console::attach_parent();

@@ -291,13 +291,7 @@ mod tests {
         (0..c.len()).map(|i| c.indices(i).to_vec()).collect()
     }
 
-    struct Lcg(u64);
-    impl Lcg {
-        fn next_u32(&mut self) -> u32 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (self.0 >> 33) as u32
-        }
-    }
+    use crate::test_util::Lcg;
 
     #[test]
     fn label_into_reuse_matches_fresh_label() {

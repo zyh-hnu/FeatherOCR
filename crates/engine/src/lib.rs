@@ -21,6 +21,8 @@ pub mod paragraph;
 pub mod post;
 pub mod rec;
 pub mod session;
+#[cfg(test)]
+mod test_util;
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -221,6 +223,9 @@ const RELAX_MAX_BOXES: usize = 2;
 const RELAX_MIN_CONF: f32 = 0.50;
 
 /// 该尺寸的图需要的留白宽度；0 = 不留白。
+// 常量为 0（功能关闭）时 `area < SMALL_IMAGE_PIXELS` 恒假，clippy 会报 impossible/absurd comparison；
+// 保留比较是为了将来把常量改回 100_000 即可重新启用。
+#[allow(clippy::impossible_comparisons, clippy::absurd_extreme_comparisons)]
 fn small_image_pad(width: u32, height: u32) -> u32 {
     let area = width as u64 * height as u64;
     if area > 0 && area < SMALL_IMAGE_PIXELS { SMALL_IMAGE_PAD } else { 0 }

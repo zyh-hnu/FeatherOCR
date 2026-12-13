@@ -441,11 +441,8 @@ mod tests {
     #[test]
     fn row_extreme_hull_matches_full_hull() {
         let (w, h) = (40usize, 30usize);
-        let mut seed = 7u64;
-        let mut rnd = move || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (seed >> 33) as u32
-        };
+        let mut lcg = crate::test_util::Lcg(7);
+        let mut rnd = move || lcg.next_u32();
         for _ in 0..20 {
             let mask: Vec<u8> = (0..w * h).map(|_| u8::from(rnd() % 100 < 55)).collect();
             let comps = Components::label(&mask, w, h, 1, usize::MAX);

@@ -104,7 +104,14 @@ impl Config {
             std::fs::create_dir_all(parent)?;
         }
         let text = serde_json::to_string_pretty(self)?;
-        std::fs::write(&path, text).with_context(|| format!("写入配置失败：{}", path.display()))
+        // 原子写：先写同目录临时文件再 rename 覆盖（Windows 上 std::fs::rename 会替换已存在文件）。
+        // 直接 write 在写到一半断电 / 崩溃时会留下截断的 config.json，下次启动解析失败。
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, text).with_context(|| format!("写入配置失败：{}", tmp.display()))?;
+        std::fs::rename(&tmp, &path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            anyhow::Error::new(e).context(format!("替换配置失败：{}", path.display()))
+        })
     }
 }
 

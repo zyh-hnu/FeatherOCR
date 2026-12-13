@@ -38,7 +38,7 @@ FeatherOCR 常见问题（FAQ）
 
 【7】如何更新版本
 - 版本更新机制：设置 → 软件更新。
-  - 更新源为 HTTP(S) 或本地路径/UNC，需要目录中含 latest.json 与发行 zip。
+  - 更新源为 https 或本地路径/UNC（不再接受明文 http://），目录中需含 latest.json、latest.json.sig（发布者签名）与发行 zip；签名校验失败会拒绝更新。
   - 检查 → 下载 → SHA256 校验 → 自动替换并重启。
 - 手动更新：直接把新版 zip 解压覆盖旧 exe 所在目录即可（配置与日志保留在
   %APPDATA%，不受影响）。

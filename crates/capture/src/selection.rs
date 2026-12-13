@@ -10,8 +10,6 @@
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
-use std::ffi::c_void;
-use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,7 +25,6 @@ use windows::Win32::Graphics::Gdi::{
     SRCAND, SRCCOPY, ScreenToClient, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, VK_ESCAPE, VK_LBUTTON, VK_RETURN,
 };
@@ -40,11 +37,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::w;
 
 use crate::{
     CaptureOptions, Frame,
     monitor::{list_monitors, virtual_desktop_rect},
+    wake::WakeEvent,
 };
 
 const MIN_SELECT: i32 = 4;
@@ -172,24 +170,14 @@ static PENDING_SELECTION: std::sync::Mutex<Option<(i32, i32, i32, i32)>> =
 static PENDING_CONFIRM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 自动复位的唤醒事件：用于跨线程调试钩子立即唤醒处于 `MsgWaitForMultipleObjectsEx` 阻塞中的选区循环。
-/// 句柄随进程存活、永不关闭（0 = 创建失败）。
-static WAKE_EVENT: OnceLock<usize> = OnceLock::new();
+static WAKE: WakeEvent = WakeEvent::new();
 
 fn wake_event() -> Option<HANDLE> {
-    let raw = *WAKE_EVENT.get_or_init(|| {
-        // SAFETY: 匿名自动复位事件，参数合法；句柄随进程存活且永不关闭。
-        unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
-            .map(|h| h.0 as usize)
-            .unwrap_or(0)
-    });
-    (raw != 0).then_some(HANDLE(raw as *mut c_void))
+    WAKE.handle()
 }
 
 fn wake() {
-    if let Some(handle) = wake_event() {
-        // SAFETY: handle 为 wake_event 创建的进程级有效事件句柄，SetEvent 线程安全。
-        let _ = unsafe { SetEvent(handle) };
-    }
+    WAKE.set();
 }
 
 /// 调试用：预置一个选区矩形（客户区坐标），下一轮消息循环生效并重绘。

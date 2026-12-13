@@ -379,8 +379,14 @@ impl Backend {
             match c.recognize(frame, insert_cjk_spaces) {
                 Ok(r) => return r.map_err(|m| anyhow::anyhow!(m)),
                 Err(e) => {
-                    tracing::warn!("识别子进程通信失败，重启后重试：{e}");
                     self.child = None;
+                    // 看门狗超时：子进程（多半是驱动）卡死，已被强杀。不原地重试——
+                    // 同一张图大概率再卡满一个超时；直接报错，下次截图会拉起全新的子进程。
+                    if e.kind() == std::io::ErrorKind::TimedOut {
+                        tracing::warn!("识别子进程无应答，已强制结束：{e}");
+                        anyhow::bail!("识别超时：识别引擎无响应，已重启，请重试");
+                    }
+                    tracing::warn!("识别子进程通信失败，重启后重试：{e}");
                 }
             }
         }

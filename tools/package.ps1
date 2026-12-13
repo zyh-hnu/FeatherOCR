@@ -67,7 +67,7 @@ Copy-Item (Join-Path $root 'FAQ.txt') $stage
     "配置：%APPDATA%\FeatherOCR\config.json（快捷键 / 自动复制 / 推理设备 / 空闲卸载秒数）",
     "日志：%APPDATA%\FeatherOCR\logs\featherocr.log（按大小轮转，保留最近 5 个；程序为 GUI 子系统，运行日志只写该文件，不输出到控制台）",
     "问题排查：见同目录 FAQ.txt",
-    "更新：设置页配置更新源（HTTP(S) 或本地路径，含 latest.json 与发行 zip），检查→SHA256 校验→自动重启完成更新",
+    "更新：设置页配置更新源（https 或本地路径，含 latest.json、latest.json.sig 与发行 zip），检查→签名与 SHA256 校验→自动重启完成更新",
     "说明：模型来自 PaddleOCR（Apache-2.0），程序 MIT；详见 LICENSE。"
 ) | Set-Content (Join-Path $stage '使用说明.txt') -Encoding UTF8
 

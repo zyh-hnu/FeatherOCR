@@ -38,8 +38,20 @@ try {
             Step 'cargo test -p featherocr-engine --release --lib --test model_fixtures --test model_screenshots -- --include-ignored（含模型测试与性能）' {
                 cargo test -p featherocr-engine --release -j $jobs --lib --test model_fixtures --test model_screenshots -- --include-ignored
             }
+            # 应用层的引擎子进程集成测试同样需要模型，日常 cargo test 不会跑到
+            Step 'cargo test -p featherocr-app --release --test engine_worker -- --include-ignored' {
+                cargo test -p featherocr-app --release -j $jobs --test engine_worker -- --include-ignored
+            }
         } else {
             Write-Host "`n跳过模型测试：models/ 或 vendor/onnxruntime/cpu/onnxruntime.dll 不存在" -ForegroundColor Yellow
+        }
+        # 屏幕捕获测试需要真实桌面会话（无桌面的 CI 上会失败，已标 #[ignore]）：交互式会话里显式跑
+        if ([Environment]::UserInteractive -and -not $env:CI) {
+            Step 'cargo test -p featherocr-capture -- --ignored（需要真实桌面）' {
+                cargo test -p featherocr-capture -j $jobs -- --ignored
+            }
+        } else {
+            Write-Host "`n跳过桌面捕获测试：非交互式会话或 CI 环境" -ForegroundColor Yellow
         }
     }
     Write-Host "`n全部通过。" -ForegroundColor Green

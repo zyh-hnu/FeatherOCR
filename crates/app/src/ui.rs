@@ -486,7 +486,7 @@ fn setting_toggle_row(ui: &mut egui::Ui, value: &mut bool, title: &str, desc: &s
     let switch_col_w = 50.0;
     let text_w = (total_w - switch_col_w).max(120.0);
 
-    let row_resp = ui.allocate_ui(egui::vec2(total_w, 0.0), |ui| {
+    ui.allocate_ui(egui::vec2(total_w, 0.0), |ui| {
         let hover_bg_idx = ui.painter().add(egui::Shape::Noop);
         let inner = ui.horizontal(|ui| {
             ui.allocate_ui_with_layout(
@@ -549,7 +549,6 @@ fn setting_toggle_row(ui: &mut egui::Ui, value: &mut bool, title: &str, desc: &s
         }
         text_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     });
-    let _ = row_resp;
     changed
 }
 
@@ -780,7 +779,7 @@ impl FeatherApp {
             self.hotkey_dirty = false;
             self.idle_dirty = false;
             self.update_url_dirty = false;
-            let _ = self.ctrl.save_config();
+            self.ctrl.save_config_or_warn();
         }
     }
 
@@ -1573,14 +1572,14 @@ impl FeatherApp {
 
                     hairline(ui);
                     ui.label(
-                        egui::RichText::new("更新源（HTTP(S) 或本地路径）")
+                        egui::RichText::new("更新源（https 或本地路径）")
                             .size(13.0)
                             .color(text_primary(ui)),
                     );
                     let url_resp = ui.add(
                         egui::TextEdit::singleline(&mut update_url)
                             .desired_width(f32::INFINITY)
-                            .hint_text("例如 http://内网服务器/featherocr 或 D:\\updates\\featherocr"),
+                            .hint_text("例如 https://内网服务器/featherocr 或 D:\\updates\\featherocr"),
                     );
                     if !url_resp.has_focus() && (self.update_url_dirty || update_url != prev_update_url) {
                         update_url_commit = true;
@@ -1718,7 +1717,7 @@ impl eframe::App for FeatherApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
-        if self.ctrl.take_quit() {
+        if self.ctrl.quit_requested() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if let Some(at) = self.auto_close_at
@@ -1761,7 +1760,7 @@ impl eframe::App for FeatherApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.flush_pending_saves();
-        let _ = self.ctrl.save_config();
+        self.ctrl.save_config_or_warn();
     }
 }
 

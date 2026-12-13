@@ -43,6 +43,7 @@ impl Decoder {
     /// 每个时间步取 argmax（并列时取最小下标）；合并连续相同标签；去掉 blank；
     /// 置信度 = 被保留标签的概率均值（每个 run 取首个时间步的概率，概率先 clamp 到 ≥ 1e-6）；
     /// 没有任何字符时置信度为 0.0。
+    #[cfg(test)]
     pub fn decode(&self, probs: &[f32], timesteps: usize, classes: usize) -> (String, f32) {
         self.try_decode(probs, timesteps, classes).expect("CTC 解码输入非法")
     }
@@ -217,18 +218,12 @@ mod tests {
 
     #[test]
     fn decode_random_one_hot_matches_naive() {
-        struct Lcg(u64);
-        impl Lcg {
-            fn next(&mut self) -> u32 {
-                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                (self.0 >> 33) as u32
-            }
-        }
+        use crate::test_util::Lcg;
         let d = Decoder::from_dict_text("甲\n乙\n丙\n丁\n戊\n", true); // 7 类
         let mut rng = Lcg(9);
         for _ in 0..200 {
-            let t = (rng.next() % 12) as usize;
-            let labels: Vec<usize> = (0..t).map(|_| (rng.next() % 7) as usize).collect();
+            let t = (rng.next_u32() % 12) as usize;
+            let labels: Vec<usize> = (0..t).map(|_| (rng.next_u32() % 7) as usize).collect();
             let p = rows(&labels, 7);
             // 朴素参考：先合并再过滤
             let mut merged: Vec<usize> = Vec::new();
@@ -268,13 +263,7 @@ mod tests {
 
     #[test]
     fn edit_distance_random_vs_full_matrix() {
-        struct Lcg(u64);
-        impl Lcg {
-            fn next(&mut self) -> u32 {
-                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                (self.0 >> 33) as u32
-            }
-        }
+        use crate::test_util::Lcg;
         fn naive(a: &str, b: &str) -> usize {
             let a: Vec<char> = a.chars().collect();
             let b: Vec<char> = b.chars().collect();
@@ -298,12 +287,12 @@ mod tests {
         let mut rng = Lcg(31);
         for _ in 0..300 {
             let mut s = String::new();
-            for _ in 0..rng.next() % 8 {
-                s.push(alphabet[(rng.next() as usize) % alphabet.len()]);
+            for _ in 0..rng.next_u32() % 8 {
+                s.push(alphabet[(rng.next_u32() as usize) % alphabet.len()]);
             }
             let mut t = String::new();
-            for _ in 0..rng.next() % 8 {
-                t.push(alphabet[(rng.next() as usize) % alphabet.len()]);
+            for _ in 0..rng.next_u32() % 8 {
+                t.push(alphabet[(rng.next_u32() as usize) % alphabet.len()]);
             }
             assert_eq!(edit_distance(&s, &t), naive(&s, &t), "s={s:?} t={t:?}");
         }

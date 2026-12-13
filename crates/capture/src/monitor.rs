@@ -111,6 +111,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "需要真实桌面会话（显示器枚举）"]
     fn list_monitors_returns_at_least_one() {
         let monitors = list_monitors().expect("enum monitors");
         assert!(!monitors.is_empty(), "应至少检测到一个显示器");
@@ -122,6 +123,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "需要真实桌面会话（显示器枚举）"]
     fn exactly_one_primary_monitor() {
         let monitors = list_monitors().expect("enum monitors");
         let primaries = monitors.iter().filter(|m| m.is_primary).count();
@@ -129,6 +131,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "需要真实桌面会话（虚拟桌面尺寸）"]
     fn virtual_desktop_rect_is_nonempty() {
         let (l, t, r, b) = virtual_desktop_rect();
         assert!(r > l, "虚拟桌面宽度应为正");

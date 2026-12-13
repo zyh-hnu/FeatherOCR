@@ -123,6 +123,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "需要真实桌面会话（屏幕捕获）"]
     fn grab_small_region_has_expected_size() {
         let frame = grab_region((0, 0, 64, 48)).expect("grab region");
         assert_eq!(frame.width, 64);
@@ -131,6 +132,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "需要真实桌面会话（屏幕捕获）"]
     fn grab_virtual_desktop_is_nonempty() {
         let frame = grab_virtual_desktop().expect("grab virtual desktop");
         assert!(frame.width > 0);

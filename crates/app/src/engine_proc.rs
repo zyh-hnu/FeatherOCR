@@ -15,7 +15,8 @@
 
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use featherocr_capture::Frame;
@@ -172,28 +173,38 @@ struct WireTiming {
     total: f32,
 }
 
-fn encode_result(r: &OcrResult) -> Vec<u8> {
+/// 非有限浮点数（NaN / ±inf）在 JSON 里会变成 `null`，而 `f32` 反序列化不接受 `null`，
+/// 会让整条识别结果解码失败；编码前统一置 0。
+fn finite(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+fn encode_result(r: &OcrResult) -> Result<Vec<u8>, String> {
     let t = &r.timing;
     let out = WireOut {
         boxes: r
             .boxes
             .iter()
-            .map(|b| WireBoxOut { q: b.quad.map(|p| [p.x, p.y]), t: &b.text, c: b.confidence })
+            .map(|b| WireBoxOut {
+                q: b.quad.map(|p| [finite(p.x), finite(p.y)]),
+                t: &b.text,
+                c: finite(b.confidence),
+            })
             .collect(),
         text: &r.text,
         timing: WireTiming {
             loaded: t.loaded_models,
-            load: t.load_ms,
-            det: t.det_ms,
-            cls: t.cls_ms,
-            rec: t.rec_ms,
-            rec_pre: t.rec_pre_ms,
-            rec_infer: t.rec_infer_ms,
-            post: t.post_ms,
-            total: t.total_ms,
+            load: finite(t.load_ms),
+            det: finite(t.det_ms),
+            cls: finite(t.cls_ms),
+            rec: finite(t.rec_ms),
+            rec_pre: finite(t.rec_pre_ms),
+            rec_infer: finite(t.rec_infer_ms),
+            post: finite(t.post_ms),
+            total: finite(t.total_ms),
         },
     };
-    serde_json::to_vec(&out).unwrap_or_default()
+    serde_json::to_vec(&out).map_err(|e| format!("序列化识别结果失败：{e}"))
 }
 
 fn decode_result(payload: &[u8]) -> Result<OcrResult, String> {
@@ -277,8 +288,16 @@ pub fn serve(args: &[String]) -> i32 {
         let reply: Result<Vec<u8>, String> = match kind[0] {
             K_LOAD => engine.load(false).map(|()| b"{}".to_vec()).map_err(|e| format!("{e:#}")),
             K_RECOGNIZE => {
-                let Ok(req) = read_recognize(&mut input, &mut frame_buf) else {
-                    return 0;
+                let req = match read_recognize(&mut input, &mut frame_buf) {
+                    Ok(req) => req,
+                    // 帧读到一半管道断了：父进程已退出，安静收尾
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return 0,
+                    // 其余是协议错误（长度字段异常等）：流已失步，必须退出让父进程重启，
+                    // 并留下原因（不用 eprintln!：stderr 管道已断时它会 panic）
+                    Err(e) => {
+                        let _ = writeln!(io::stderr(), "识别子进程：读取请求失败：{e}");
+                        return 4;
+                    }
                 };
                 let opts = RecognizeOptions {
                     insert_cjk_spaces: req.insert_cjk_spaces,
@@ -293,10 +312,13 @@ pub fn serve(args: &[String]) -> i32 {
                         &opts,
                         &mut scratch,
                     )
-                    .map(|r| encode_result(&r))
                     .map_err(|e| format!("{e:#}"))
+                    .and_then(|r| encode_result(&r))
             }
-            _ => return 3,
+            other => {
+                let _ = writeln!(io::stderr(), "识别子进程：未知请求类型 {other}");
+                return 3;
+            }
         };
         if write_reply(&mut out, &reply).is_err() {
             return 0;
@@ -313,7 +335,9 @@ pub struct Remote {
     /// `Drop` 时移交给后台回收线程，所以是 `Option`。
     child: Option<Child>,
     stdin: Option<ChildStdin>,
-    stdout: ChildStdout,
+    /// 应答由独立读线程（阻塞读 stdout）转发进来：主线程用 `recv_timeout` 等，
+    /// 子进程（DirectML 驱动等）卡死时能超时强杀，而不是永久挂住识别线程。
+    replies: Receiver<io::Result<Reply>>,
     /// 已发出但尚未读取应答的预热请求数（应答按顺序返回）。
     pending: usize,
 }
@@ -351,8 +375,46 @@ fn forward_stderr(stderr: ChildStderr) {
     });
 }
 
+/// 一帧应答：外层 `io::Result` = 通信失败；内层 `Err` = 引擎报错文本。
+type Reply = Result<Vec<u8>, String>;
+
+/// 等待预热（加载模型）应答的上限。
+const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// 等待识别应答的上限（没有预热时，首次识别还包含模型加载）。
+const RECOGNIZE_TIMEOUT: Duration = Duration::from_secs(90);
+
 fn broken() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "识别子进程管道已关闭")
+}
+
+/// 起一个读线程：阻塞读应答帧并转发进通道。读到错误（含 EOF）后发出该错误并退出；
+/// 子进程被杀、管道关闭时 `read_exact` 返回，线程随之结束。
+fn spawn_reply_reader(
+    mut r: impl Read + Send + 'static,
+) -> io::Result<Receiver<io::Result<Reply>>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new().name("featherocr-engine-reply".into()).spawn(move || {
+        loop {
+            let reply = read_reply(&mut r);
+            let failed = reply.is_err();
+            if tx.send(reply).is_err() || failed {
+                break;
+            }
+        }
+    })?;
+    Ok(rx)
+}
+
+/// 带超时地取一帧应答：超时 → `TimedOut`；读线程已结束 → `BrokenPipe`。
+fn recv_reply(rx: &Receiver<io::Result<Reply>>, timeout: Duration) -> io::Result<Reply> {
+    match rx.recv_timeout(timeout) {
+        Ok(reply) => reply,
+        Err(RecvTimeoutError::Timeout) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("识别子进程 {} 秒无应答", timeout.as_secs()),
+        )),
+        Err(RecvTimeoutError::Disconnected) => Err(broken()),
+    }
 }
 
 impl Remote {
@@ -381,7 +443,32 @@ impl Remote {
         if let Some(stderr) = child.stderr.take() {
             forward_stderr(stderr);
         }
-        Ok(Self { child: Some(child), stdin: Some(stdin), stdout, pending: 0 })
+        let replies = match spawn_reply_reader(stdout) {
+            Ok(rx) => rx,
+            Err(e) => {
+                let _ = child.kill();
+                return Err(e);
+            }
+        };
+        Ok(Self { child: Some(child), stdin: Some(stdin), replies, pending: 0 })
+    }
+
+    /// 看门狗：带超时等一帧应答。超时说明子进程卡死（驱动挂起等）：立即强杀，
+    /// 返回 `TimedOut`，调用方应丢弃本 `Remote`（`Drop` 会在后台回收进程）并重建。
+    fn wait_reply(&mut self, timeout: Duration) -> io::Result<Reply> {
+        let reply = recv_reply(&self.replies, timeout);
+        if matches!(&reply, Err(e) if e.kind() == io::ErrorKind::TimedOut) {
+            self.kill();
+        }
+        reply
+    }
+
+    /// 强杀子进程：先关 stdin 再 kill，读线程随管道关闭退出；等待回收交给 `Drop`。
+    fn kill(&mut self) {
+        self.stdin.take();
+        if let Some(c) = self.child.as_mut() {
+            let _ = c.kill();
+        }
     }
 
     /// 让子进程开始加载模型（不等待完成）。用于「按下快捷键 → 用户拖选区」期间并行加载。
@@ -396,8 +483,13 @@ impl Remote {
     /// 等待所有已发出的预热完成。
     pub fn sync(&mut self) -> io::Result<()> {
         while self.pending > 0 {
-            let _ = read_reply(&mut self.stdout)?;
+            let reply = self.wait_reply(LOAD_TIMEOUT)?;
             self.pending -= 1;
+            // 预热的内层错误（模型缺失、DLL 加载失败等）不让本次同步失败——随后的识别会重试，
+            // 并把同一个错误带给用户——但必须记录，否则日志里只剩后面的症状。
+            if let Err(msg) = reply {
+                tracing::warn!("识别子进程预热失败：{msg}");
+            }
         }
         Ok(())
     }
@@ -418,7 +510,7 @@ impl Remote {
             insert_cjk_spaces,
             &frame.bgra,
         )?;
-        Ok(read_reply(&mut self.stdout)?.and_then(|p| decode_result(&p)))
+        Ok(self.wait_reply(RECOGNIZE_TIMEOUT)?.and_then(|p| decode_result(&p)))
     }
 }
 
@@ -486,9 +578,59 @@ mod tests {
     }
 
     #[test]
+    fn reply_reader_forwards_frames_then_reports_eof() {
+        let mut buf = Vec::new();
+        write_reply(&mut buf, &Ok(b"abc".to_vec())).unwrap();
+        write_reply(&mut buf, &Err("坏了".to_string())).unwrap();
+        let rx = spawn_reply_reader(Cursor::new(buf)).unwrap();
+        let t = Duration::from_secs(5);
+        assert_eq!(recv_reply(&rx, t).unwrap(), Ok(b"abc".to_vec()));
+        assert_eq!(recv_reply(&rx, t).unwrap(), Err("坏了".to_string()));
+        assert!(recv_reply(&rx, t).is_err(), "流结束应报错");
+    }
+
+    #[test]
+    fn recv_reply_times_out_instead_of_blocking() {
+        let (_tx, rx) = mpsc::channel::<io::Result<Reply>>();
+        let t0 = Instant::now();
+        let err = recv_reply(&rx, Duration::from_millis(50)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(t0.elapsed() < Duration::from_secs(5), "应按超时返回，不能一直阻塞");
+    }
+
+    #[test]
+    fn non_finite_values_do_not_break_decoding() {
+        let mut r = sample();
+        r.boxes[0].confidence = f32::NAN;
+        r.boxes[1].quad[2] = Point::new(f32::INFINITY, f32::NEG_INFINITY);
+        r.timing.det_ms = f32::NAN;
+        let payload = encode_result(&r).expect("非有限值应被清零而不是编码失败");
+        let back = decode_result(&payload).expect("整条结果不应因 NaN 解码失败");
+        assert_eq!(back.boxes.len(), 2);
+        assert_eq!(back.boxes[0].text, "你好 world");
+        assert_eq!(back.boxes[0].confidence, 0.0);
+        assert_eq!(back.boxes[1].quad[2].x, 0.0);
+        assert_eq!(back.timing.det_ms, 0.0);
+    }
+
+    #[test]
+    fn truncated_frame_is_unexpected_eof() {
+        // 帧头声明 16 字节像素，实际只有 4 字节：应报 UnexpectedEof（父进程已走），而非协议错误
+        let mut buf = Vec::new();
+        write_recognize(&mut buf, 2, 2, 8, false, &[0u8; 16]).unwrap();
+        buf.truncate(buf.len() - 12);
+        let mut cur = Cursor::new(buf);
+        let mut kind = [0u8; 1];
+        cur.read_exact(&mut kind).unwrap();
+        let mut data = Vec::new();
+        let err = read_recognize(&mut cur, &mut data).err().expect("应失败");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
     fn result_roundtrips_exactly() {
         let r = sample();
-        assert_eq!(decode_result(&encode_result(&r)).unwrap(), r);
+        assert_eq!(decode_result(&encode_result(&r).unwrap()).unwrap(), r);
     }
 
     #[test]

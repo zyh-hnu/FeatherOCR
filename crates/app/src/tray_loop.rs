@@ -11,20 +11,18 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::c_void;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
+use featherocr_capture::WakeEvent;
 use tray_icon::TrayIcon;
 use windows::Win32::Foundation::{HANDLE, WAIT_FAILED};
-use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
     PeekMessageW, QS_ALLINPUT, TranslateMessage,
 };
-use windows::core::PCWSTR;
 
 use crate::state::Shared;
 
@@ -39,30 +37,18 @@ pub enum TrayOutcome {
 /// 没有唤醒事件（创建失败，极少见）时的兜底轮询间隔。
 const FALLBACK_POLL_MS: u32 = 10;
 
-/// 自动复位的唤醒事件，句柄值存为 usize 以便放进 static（0 = 创建失败）。
-/// 句柄随进程存活、永不关闭。
-static WAKE_EVENT: OnceLock<usize> = OnceLock::new();
+/// 托盘消息泵的唤醒事件（公共实现见 `featherocr_capture::WakeEvent`）。
+static WAKE: WakeEvent = WakeEvent::new();
 
 fn wake_event() -> Option<HANDLE> {
-    let raw = *WAKE_EVENT.get_or_init(|| {
-        // SAFETY: 参数均合法——无安全属性、自动复位、初始无信号、匿名事件；
-        // 返回的句柄只在本模块使用，进程生命周期内不关闭。
-        unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
-            .map(|h| h.0 as usize)
-            .unwrap_or(0)
-    });
-    (raw != 0).then_some(HANDLE(raw as *mut c_void))
+    WAKE.handle()
 }
 
 /// 唤醒托盘消息泵：后台线程往 channel 发完事件后调用。
 /// 事件是自动复位的：消息泵不在等待时置位，下一次等待会立即返回，不会丢唤醒。
 /// GUI 阶段同时通知已登记的 egui 窗口重绘（见 [`set_gui_context`]），界面不必再定时轮询。
 pub fn wake() {
-    if let Some(handle) = wake_event() {
-        // SAFETY: handle 是 wake_event 创建且永不关闭的有效事件句柄；
-        // SetEvent 可从任意线程调用。
-        let _ = unsafe { SetEvent(handle) };
-    }
+    WAKE.set();
     if let Some(ctx) = GUI_CTX.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         // egui::Context 可跨线程调用 request_repaint：窗口静置时 UI 线程在事件循环里休眠，
         // 这里把它唤醒去排空 channel（快捷键 / 选区 / 识别结果 / 更新状态）。

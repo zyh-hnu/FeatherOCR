@@ -22,6 +22,7 @@
 mod grab;
 mod monitor;
 mod selection;
+mod wake;
 
 /// 区域捕获选项。默认值即"最保守捕获"（等价于以往行为）：
 /// OCR 等对"拍到什么"敏感的场景直接用 `CaptureOptions::default()`。
@@ -38,6 +39,7 @@ pub use monitor::{MonitorInfo, ensure_dpi_aware, list_monitors, virtual_desktop_
 pub use selection::{
     capture_selection, capture_selection_with, debug_confirm, debug_set_selection,
 };
+pub use wake::WakeEvent;
 
 #[cfg(test)]
 mod tests {

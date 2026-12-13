@@ -72,7 +72,10 @@ pub fn install(ctx: &egui::Context) {
 fn load_mapped(path: &str, face: u32) -> Option<FontData> {
     let file = std::fs::File::open(path).ok()?;
     // SAFETY: 只读映射；Mmap 持有文件句柄，存活期间映射始终有效（只读映射不存在
-    // 别的写入者引入数据竞争的问题；系统字体文件在本进程生命周期内不会变化）。
+    // 别的写入者引入数据竞争的问题）。
+    // 假设：系统字体文件在本进程生命周期内不会被外部截断或改写（C:\Windows\Fonts 需要管理员
+    // 权限才能写）。若文件被截断，访问映射页会触发 SIGBUS/访问违例，属 memmap2 已知的不可
+    // 完全消除风险，这里接受它；字体来自系统目录而非用户可写路径，风险可控。
     let mapped = match unsafe { memmap2::Mmap::map(&file) } {
         Ok(m) => m,
         Err(err) => {

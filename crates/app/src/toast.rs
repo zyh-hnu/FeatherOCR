@@ -104,6 +104,33 @@ fn thread_main() {
     }
 }
 
+/// Win32 调用结果的统一判定。失败时留一条 warn 日志——原先是 `let _ =` 静默丢弃，
+/// GDI 对象删除失败（泄漏）、定时器没设上都不会留下任何痕迹。
+trait Win32Outcome {
+    fn failure(&self) -> Option<String>;
+}
+impl Win32Outcome for windows::core::BOOL {
+    fn failure(&self) -> Option<String> {
+        (!self.as_bool()).then(|| "返回 FALSE".to_string())
+    }
+}
+impl<T> Win32Outcome for windows::core::Result<T> {
+    fn failure(&self) -> Option<String> {
+        self.as_ref().err().map(|e| e.to_string())
+    }
+}
+impl Win32Outcome for usize {
+    fn failure(&self) -> Option<String> {
+        (*self == 0).then(|| "返回 0".to_string())
+    }
+}
+
+fn check(what: &str, outcome: impl Win32Outcome) {
+    if let Some(why) = outcome.failure() {
+        tracing::warn!("toast：{what} 失败（{why}）");
+    }
+}
+
 /// 鼠标所在显示器的有效 DPI；查询失败时退回系统 DPI。
 fn dpi_at_cursor() -> u32 {
     // SAFETY: 只读查询；输出参数指向本栈变量，显示器句柄由系统按坐标返回（NEAREST 不会为空）。
@@ -201,7 +228,7 @@ fn run_once() {
         }
 
         FONT.with(|f| f.set(0));
-        let _ = DeleteObject(font.into());
+        check("DeleteObject(字体)", DeleteObject(font.into()));
         let _ = UnregisterClassW(class_name, Some(instance.into()));
     }
 }
@@ -237,12 +264,12 @@ unsafe fn apply(hwnd: HWND, text: &str, ttl_ms: u32, first: bool) {
             POS.with(|p| p.set((x, y)));
         }
         let (x, y) = POS.with(Cell::get);
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+        check("SetWindowPos", SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE));
         let r = scale(10) * 2;
         // 区域归系统所有，SetWindowRgn 之后不需要也不能再释放
         let _ = SetWindowRgn(hwnd, Some(CreateRoundRectRgn(0, 0, w + 1, h + 1, r, r)), true);
         let _ = InvalidateRect(Some(hwnd), None, true);
-        let _ = SetTimer(Some(hwnd), TIMER_ID, ttl_ms.max(200), None);
+        check("SetTimer", SetTimer(Some(hwnd), TIMER_ID, ttl_ms.max(200), None));
     }
 }
 
@@ -258,7 +285,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let _ = GetClientRect(hwnd, &mut rc);
                 let bg = CreateSolidBrush(COLORREF(0x002A_241F)); // rgb(31,36,42)，BGR 排布
                 FillRect(hdc, &rc, bg);
-                let _ = DeleteObject(bg.into());
+                check("DeleteObject(画刷)", DeleteObject(bg.into()));
                 SetBkMode(hdc, TRANSPARENT);
                 SetTextColor(hdc, COLORREF(0x00FF_FFFF));
                 let old = SelectObject(hdc, HFONT(FONT.with(Cell::get) as *mut c_void).into());
@@ -284,8 +311,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             WM_TIMER => {
                 // 先清掉句柄再销毁：此后的 show() 会走「线程收尾 → 再开一轮」分支
                 lock().hwnd = 0;
-                let _ = KillTimer(Some(hwnd), TIMER_ID);
-                let _ = DestroyWindow(hwnd);
+                check("KillTimer", KillTimer(Some(hwnd), TIMER_ID));
+                check("DestroyWindow", DestroyWindow(hwnd));
                 LRESULT(0)
             }
             WM_DESTROY => {

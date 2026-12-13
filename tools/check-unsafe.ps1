@@ -36,6 +36,7 @@ $unsafeWhitelist = @(
     'crates/capture/src/grab.rs',        # GDI 屏幕捕获
     'crates/capture/src/monitor.rs',     # 多显示器/DPI 枚举
     'crates/capture/src/selection.rs',  # Win32 选区覆盖层窗口
+    'crates/capture/src/wake.rs',        # 自动复位唤醒事件（选区循环 / 托盘消息泵共用）
     'crates/app/src/main.rs',            # EmptyWorkingSet / 进程内存计数
     'crates/app/src/tray_loop.rs',       # 托盘消息泵
     'crates/app/src/single_instance.rs', # 命名互斥体单实例

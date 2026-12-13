@@ -44,11 +44,8 @@ fn cross(o: Point, a: Point, b: Point) -> f32 {
 fn clean_sorted_into(points: &[Point], out: &mut Vec<Point>) {
     out.clear();
     out.extend(points.iter().copied().filter(|p| p.x.is_finite() && p.y.is_finite()));
-    out.sort_by(|a, b| {
-        a.x.partial_cmp(&b.x)
-            .expect("已过滤非有限值")
-            .then(a.y.partial_cmp(&b.y).expect("已过滤非有限值"))
-    });
+    // 已过滤非有限值；total_cmp 给出全序，不需要 partial_cmp + expect。
+    out.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
     out.dedup();
 }
 
@@ -264,20 +261,7 @@ mod tests {
     use super::*;
     use std::f32::consts::{FRAC_PI_2, PI};
 
-    /// 确定性伪随机数（LCG），测试专用，不引入 rand。
-    struct Lcg(u64);
-    impl Lcg {
-        fn new(seed: u64) -> Self {
-            Self(seed | 1)
-        }
-        fn next_u32(&mut self) -> u32 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (self.0 >> 33) as u32
-        }
-        fn next_f32(&mut self, min: f32, max: f32) -> f32 {
-            min + (self.next_u32() as f32 / u32::MAX as f32) * (max - min)
-        }
-    }
+    use crate::test_util::Lcg;
 
     fn p(x: f32, y: f32) -> Point {
         Point::new(x, y)
