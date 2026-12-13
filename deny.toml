@@ -11,7 +11,17 @@ all-features = true
 # 已知漏洞/被 yank 的依赖直接失败；未维护的依赖记警告。
 # 临时豁免要带原因与到期日，防止遗忘：
 #   { id = "RUSTSEC-0000-0000", reason = "……", expiry = "2026-12-31" }
-ignore = []
+# zip 2.6.1 的 6 条公告均出在 ZipArchive::extract / ZipStreamReader / AES 解密（aes-crypto）上；
+# update.rs 只用 ZipArchive::new + by_index 逐条读取并自行拦截路径穿越，未启用 aes-crypto，不受影响。
+# 临时豁免，待 zip 升级到 9.x（2026-12-13 时 rsproxy 镜像下载失败）后删除，最迟 2026-12-31 复查。
+ignore = [
+    { id = "RUSTSEC-2026-0367", reason = "zip extract() SUID 位：未调用 extract()" },
+    { id = "RUSTSEC-2026-0368", reason = "zip extract() 符号链接：未调用 extract()" },
+    { id = "RUSTSEC-2026-0369", reason = "zip ZipStreamReader：未使用" },
+    { id = "RUSTSEC-2026-0429", reason = "zip extract() 符号链接大小：未调用 extract()" },
+    { id = "RUSTSEC-2026-0545", reason = "zip AES 校验：未启用 aes-crypto" },
+    { id = "RUSTSEC-2026-0548", reason = "zip ZipStreamReader 头名不一致：未使用" },
+]
 yanked = "deny"
 # 未维护的依赖：只对直接依赖报错（transitive 里 egui 生态难免有停更的）。
 unmaintained = "workspace"
