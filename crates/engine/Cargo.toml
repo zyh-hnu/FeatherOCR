@@ -19,3 +19,8 @@ criterion.workspace = true
 [[bench]]
 name = "pipeline"
 harness = false
+
+# decode_db / crop_rotated 微基准：不需要模型与 dll
+[[bench]]
+name = "micro"
+harness = false
