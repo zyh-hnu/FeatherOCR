@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{
@@ -53,8 +53,16 @@ const MIN_SELECT: i32 = 4;
 const MAX_BAND_H: i32 = 512;
 /// 选区循环处于拖拽态时 `GetAsyncKeyState` 兜底轮询周期（ms）。
 const DRAG_POLL_MS: u32 = 8;
-/// 选区失去前台焦点（如启动抢焦点失败或 Alt+Tab 切走）时的兜底轮询周期（ms）。
+/// 选区失去前台焦点（如启动抢焦点失败或 Alt+Tab 切走）时的兜底轮询周期（ms）：刚失焦时最密。
 const UNFOCUSED_POLL_MS: u32 = 30;
+/// 失焦超过 [`UNFOCUSED_MID_AFTER`] 后的轮询周期（ms）。
+const UNFOCUSED_MID_POLL_MS: u32 = 100;
+/// 失焦超过 [`UNFOCUSED_IDLE_AFTER`] 后的轮询周期（ms）：用户多半已离开，只做低频兜底。
+const UNFOCUSED_IDLE_POLL_MS: u32 = 250;
+const UNFOCUSED_MID_AFTER: Duration = Duration::from_secs(2);
+const UNFOCUSED_IDLE_AFTER: Duration = Duration::from_secs(10);
+/// 持续失焦（且没在拖拽）超过该时长就自动取消选区，避免热键后切走/挂机让覆盖层与冻结位图一直占着。
+const UNFOCUSED_CANCEL_AFTER: Duration = Duration::from_secs(60);
 
 /// 单个显示器的冻结表面句柄（非拥有：实际资源由 `SelectionGuard` 持有并释放）。
 #[derive(Clone, Copy)]
@@ -200,21 +208,49 @@ pub fn debug_confirm() {
 /// 选区循环的等待策略。
 ///
 /// - 空闲且持有前台焦点时无限期阻塞（0 Hz 唤醒）；
-/// - 拖拽中或失去前台焦点时才限时唤醒并做 `GetAsyncKeyState` 兜底，防止远程桌面/焦点被抢/丢失 `WM_LBUTTONUP` 时卡死。
+/// - 拖拽中或失去前台焦点时才限时唤醒并做 `GetAsyncKeyState` 兜底，防止远程桌面/焦点被抢/丢失 `WM_LBUTTONUP` 时卡死；
+/// - 失焦轮询随失焦时长逐级退避（30 → 100 → 250 ms），持续失焦超过 60 s 自动取消选区。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WaitPolicy {
     poll_keys: bool,
     timeout_ms: Option<u32>,
 }
 
-fn wait_policy(dragging: bool, focused: bool) -> WaitPolicy {
+/// `unfocused_for`：已连续失焦（且未拖拽）的时长；`None` 表示持有焦点或正在拖拽。
+fn wait_policy(dragging: bool, unfocused_for: Option<Duration>) -> WaitPolicy {
     if dragging {
-        WaitPolicy { poll_keys: true, timeout_ms: Some(DRAG_POLL_MS) }
-    } else if !focused {
-        WaitPolicy { poll_keys: true, timeout_ms: Some(UNFOCUSED_POLL_MS) }
-    } else {
-        WaitPolicy { poll_keys: false, timeout_ms: None }
+        return WaitPolicy { poll_keys: true, timeout_ms: Some(DRAG_POLL_MS) };
     }
+    match unfocused_for {
+        Some(d) => WaitPolicy { poll_keys: true, timeout_ms: Some(unfocused_poll_ms(d)) },
+        None => WaitPolicy { poll_keys: false, timeout_ms: None },
+    }
+}
+
+/// 失焦轮询周期：刚失焦时密（用户可能马上切回），越久越疏。
+fn unfocused_poll_ms(unfocused_for: Duration) -> u32 {
+    if unfocused_for < UNFOCUSED_MID_AFTER {
+        UNFOCUSED_POLL_MS
+    } else if unfocused_for < UNFOCUSED_IDLE_AFTER {
+        UNFOCUSED_MID_POLL_MS
+    } else {
+        UNFOCUSED_IDLE_POLL_MS
+    }
+}
+
+/// 更新「连续失焦起点」并返回已失焦时长。`active`（持有焦点或正在拖拽）时清零返回 `None`。
+fn track_unfocused(since: &mut Option<Instant>, active: bool, now: Instant) -> Option<Duration> {
+    if active {
+        *since = None;
+        return None;
+    }
+    let start = *since.get_or_insert(now);
+    Some(now.saturating_duration_since(start))
+}
+
+/// 持续失焦是否已久到应自动取消选区。
+fn should_cancel_unfocused(unfocused_for: Option<Duration>) -> bool {
+    unfocused_for.is_some_and(|d| d >= UNFOCUSED_CANCEL_AFTER)
 }
 
 fn wait_for_input(timeout_ms: Option<u32>) {
@@ -885,6 +921,8 @@ pub fn capture_selection_with(opts: &CaptureOptions) -> Result<Option<Frame>> {
             let mut prev_esc = false;
             let mut prev_enter = false;
             let mut prev_lbutton = false;
+            // 连续失焦的起点（持有焦点或拖拽中为 None）
+            let mut unfocused_since: Option<Instant> = None;
             loop {
                 // WM_QUIT 要退出外层循环（只 break 内层 while 会让外层空转）。
                 let mut quit_seen = false;
@@ -905,7 +943,9 @@ pub fn capture_selection_with(opts: &CaptureOptions) -> Result<Option<Frame>> {
                 let focused = GetForegroundWindow() == hwnd;
                 let dragging =
                     OVERLAY.with(|cell| cell.borrow().as_ref().is_some_and(|s| s.dragging_mouse));
-                if wait_policy(dragging, focused).poll_keys {
+                let unfocused_for =
+                    track_unfocused(&mut unfocused_since, focused || dragging, Instant::now());
+                if wait_policy(dragging, unfocused_for).poll_keys {
                     let esc = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
                     let enter = (GetAsyncKeyState(VK_RETURN.0 as i32) as u16 & 0x8000) != 0;
                     let lbutton = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
@@ -1000,7 +1040,21 @@ pub fn capture_selection_with(opts: &CaptureOptions) -> Result<Option<Frame>> {
                     break;
                 }
                 let focused_now = GetForegroundWindow() == hwnd;
-                wait_for_input(wait_policy(dragging_now, focused_now).timeout_ms);
+                let unfocused_for = track_unfocused(
+                    &mut unfocused_since,
+                    focused_now || dragging_now,
+                    Instant::now(),
+                );
+                if should_cancel_unfocused(unfocused_for) {
+                    // 长时间失焦（切走/挂机）：当作取消。done 仍为 false，下方收尾按取消处理。
+                    OVERLAY.with(|cell| {
+                        if let Some(state) = cell.borrow_mut().as_mut() {
+                            state.cancelled = true;
+                        }
+                    });
+                    break;
+                }
+                wait_for_input(wait_policy(dragging_now, unfocused_for).timeout_ms);
             }
 
             let result = OVERLAY.with(|cell| {
@@ -1290,25 +1344,63 @@ mod tests {
     #[test]
     fn wait_policy_blocks_when_idle_and_focused() {
         assert_eq!(
-            wait_policy(false, true),
+            wait_policy(false, None),
             WaitPolicy { poll_keys: false, timeout_ms: None },
             "空闲且持有焦点时应无限阻塞、不轮询按键"
         );
         assert_eq!(
-            wait_policy(true, true),
+            wait_policy(true, None),
             WaitPolicy { poll_keys: true, timeout_ms: Some(DRAG_POLL_MS) },
             "拖拽中需高频兜底"
         );
         assert_eq!(
-            wait_policy(false, false),
+            wait_policy(false, Some(Duration::ZERO)),
             WaitPolicy { poll_keys: true, timeout_ms: Some(UNFOCUSED_POLL_MS) },
-            "失去焦点时保留低频按键兜底"
+            "刚失去焦点时保留按键兜底"
         );
         assert_eq!(
-            wait_policy(true, false),
+            wait_policy(true, Some(Duration::from_secs(30))),
             WaitPolicy { poll_keys: true, timeout_ms: Some(DRAG_POLL_MS) },
             "拖拽且失焦优先按拖拽粒度兜底"
         );
+    }
+
+    #[test]
+    fn unfocused_poll_backs_off_with_time() {
+        assert_eq!(unfocused_poll_ms(Duration::ZERO), UNFOCUSED_POLL_MS);
+        assert_eq!(unfocused_poll_ms(Duration::from_millis(1999)), UNFOCUSED_POLL_MS);
+        assert_eq!(unfocused_poll_ms(Duration::from_secs(2)), UNFOCUSED_MID_POLL_MS);
+        assert_eq!(unfocused_poll_ms(Duration::from_millis(9999)), UNFOCUSED_MID_POLL_MS);
+        assert_eq!(unfocused_poll_ms(Duration::from_secs(10)), UNFOCUSED_IDLE_POLL_MS);
+        assert_eq!(unfocused_poll_ms(Duration::from_secs(3600)), UNFOCUSED_IDLE_POLL_MS);
+    }
+
+    #[test]
+    fn track_unfocused_counts_and_resets() {
+        let t0 = Instant::now();
+        let mut since = None;
+        assert_eq!(track_unfocused(&mut since, true, t0), None, "持有焦点不计时");
+        assert_eq!(
+            track_unfocused(&mut since, false, t0),
+            Some(Duration::ZERO),
+            "首次失焦从 0 起算"
+        );
+        let later = t0 + Duration::from_secs(5);
+        assert_eq!(track_unfocused(&mut since, false, later), Some(Duration::from_secs(5)));
+        assert_eq!(track_unfocused(&mut since, true, later), None, "切回焦点或开始拖拽应清零");
+        assert_eq!(
+            track_unfocused(&mut since, false, later),
+            Some(Duration::ZERO),
+            "再次失焦重新计时"
+        );
+    }
+
+    #[test]
+    fn long_unfocus_cancels_selection() {
+        assert!(!should_cancel_unfocused(None));
+        assert!(!should_cancel_unfocused(Some(Duration::from_secs(59))));
+        assert!(should_cancel_unfocused(Some(UNFOCUSED_CANCEL_AFTER)));
+        assert!(should_cancel_unfocused(Some(Duration::from_secs(3600))));
     }
 
     #[test]
