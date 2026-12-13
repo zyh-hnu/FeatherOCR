@@ -6,6 +6,7 @@
 
 #![allow(unsafe_code)]
 
+use crate::lock_ext::LockExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -43,7 +44,7 @@ pub fn rgba_to_frame(width: u32, height: u32, rgba: &[u8]) -> Option<Frame> {
 
 /// 按当前配置同步监视线程：已开启且未运行则启动；已关闭的由线程自己发现并退出。
 pub fn sync(ctrl: &Arc<Controller>) {
-    if !ctrl.config.lock().unwrap().clipboard_ocr {
+    if !ctrl.config.lock_or_recover().clipboard_ocr {
         return;
     }
     if RUNNING.swap(true, Ordering::SeqCst) {
@@ -64,7 +65,7 @@ fn run(ctrl: &Arc<Controller>) {
     let mut last = sequence();
     loop {
         thread::sleep(POLL);
-        if !ctrl.config.lock().unwrap().clipboard_ocr {
+        if !ctrl.config.lock_or_recover().clipboard_ocr {
             return;
         }
         let seq = sequence();

@@ -5,6 +5,7 @@
 //!
 //! 未启用时只有一次原子读，零开销。
 
+use crate::lock_ext::LockExt;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -48,7 +49,7 @@ pub fn record_ui(elapsed: Duration) {
         return;
     }
     let ms = elapsed.as_secs_f32() * 1000.0;
-    let mut guard = STATS.lock().unwrap();
+    let mut guard = STATS.lock_or_recover();
     let s = guard.get_or_insert_with(|| Stats::new(Instant::now(), None));
     s.ui_sum += ms;
     s.ui_max = s.ui_max.max(ms);
@@ -60,7 +61,7 @@ pub fn record(cpu_usage: Option<f32>) {
         return;
     }
     let now = Instant::now();
-    let mut guard = STATS.lock().unwrap();
+    let mut guard = STATS.lock_or_recover();
     let s = guard.get_or_insert_with(|| Stats::new(now, None));
     if let Some(last) = s.last_frame {
         s.gap_max = s.gap_max.max((now - last).as_secs_f32() * 1000.0);

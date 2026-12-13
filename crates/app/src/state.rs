@@ -4,6 +4,7 @@
 //! eframe 的 App 每个窗口会话重建一次、只做展示——窗口关闭后 eframe 与 GL 上下文
 //! 整体销毁，常驻内存回到托盘基线。
 
+use crate::lock_ext::LockExt;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -88,6 +89,12 @@ pub struct Controller {
     /// 可编辑的识别结果文本（结果框直接改写）。
     pub result: Mutex<String>,
     pub timing_text: Mutex<String>,
+    /// 最近一次识别的「按原行」文本（每个视觉行一个 \n）。
+    result_lines: Mutex<String>,
+    /// 最近一次识别的「合并段落」文本（软换行已接成一行；只重跑排版，不重跑模型）。
+    result_merged: Mutex<String>,
+    /// 结果框当前是否显示合并段落版本（同时决定后续识别的自动复制 / 显示内容）。
+    merged_view: AtomicBool,
     /// 模型 / dll 缺失等可操作错误的处理指引。
     pub error_hint: Mutex<Option<String>>,
     pub view: Mutex<View>,
@@ -160,6 +167,9 @@ impl Controller {
             config: Mutex::new(config),
             result: Mutex::new(String::new()),
             timing_text: Mutex::new(String::new()),
+            result_lines: Mutex::new(String::new()),
+            result_merged: Mutex::new(String::new()),
+            merged_view: AtomicBool::new(false),
             error_hint: Mutex::new(None),
             view: Mutex::new(initial_view),
             silent,
@@ -193,14 +203,31 @@ impl Controller {
         Ok(ctrl)
     }
 
+    /// 结果框当前是否为「合并段落」视图。
+    pub fn merged_view(&self) -> bool {
+        self.merged_view.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 切换「按原行 / 合并段落」：直接用缓存的两份排版文本替换结果框内容（无需重跑模型）。
+    /// 注意会覆盖用户对结果框的手动编辑。
+    pub fn set_merged_view(&self, merged: bool) {
+        self.merged_view.store(merged, std::sync::atomic::Ordering::Relaxed);
+        let text = if merged {
+            self.result_merged.lock_or_recover().clone()
+        } else {
+            self.result_lines.lock_or_recover().clone()
+        };
+        *self.result.lock_or_recover() = text;
+    }
+
     /// 把一帧现成的图像（如剪贴板图片）直接送去识别，不经过选区。
     pub fn submit_frame(&self, frame: Frame, trigger: Trigger) {
-        *self.error_hint.lock().unwrap() = None;
-        *self.status.lock().unwrap() = "识别中…".into();
+        *self.error_hint.lock_or_recover() = None;
+        *self.status.lock_or_recover() = "识别中…".into();
         self.show_toast("识别中…", 30_000);
         let item = WorkItem { frame, hotkey_at: Instant::now(), capture_ms: 0.0, trigger };
         if self.tx_work.send(item).is_err() {
-            *self.status.lock().unwrap() = "识别线程已退出".into();
+            *self.status.lock_or_recover() = "识别线程已退出".into();
             self.request_window();
         }
         crate::tray_loop::wake();
@@ -241,14 +268,14 @@ impl Controller {
         if self.selecting.swap(true, Ordering::SeqCst) {
             return;
         }
-        *self.hotkey_at.lock().unwrap() = Some(Instant::now());
-        *self.error_hint.lock().unwrap() = None; // 新一轮截图清除上一轮的错误提示
-        *self.status.lock().unwrap() = "选区中：拖拽选择，ESC 取消".into();
+        *self.hotkey_at.lock_or_recover() = Some(Instant::now());
+        *self.error_hint.lock_or_recover() = None; // 新一轮截图清除上一轮的错误提示
+        *self.status.lock_or_recover() = "选区中：拖拽选择，ESC 取消".into();
         tracing::debug!("开始选区");
         // 用户拖选区的这段时间里，引擎子进程并行启动并加载模型：
         // 把约 370 ms 的加载藏进交互里，空闲退出再激进也不拖慢出字。
         self.tx_work.prewarm();
-        let layered = self.config.lock().unwrap().capture_layered;
+        let layered = self.config.lock_or_recover().capture_layered;
         let tx = self.tx_ctrl.clone();
         let spawned =
             std::thread::Builder::new().name("featherocr-selection".into()).spawn(move || {
@@ -266,7 +293,7 @@ impl Controller {
         if let Err(err) = spawned {
             // 复位状态，否则 selecting 卡死、之后永远无法再截图
             self.selecting.store(false, Ordering::SeqCst);
-            *self.status.lock().unwrap() = format!("启动选区失败：{err}");
+            *self.status.lock_or_recover() = format!("启动选区失败：{err}");
             if self.silent {
                 eprintln!("FeatherOCR：启动选区失败：{err}");
                 self.set_exit_code(1);
@@ -282,16 +309,16 @@ impl Controller {
         self.selecting.store(false, Ordering::SeqCst);
         match frame {
             Some(frame) => {
-                *self.status.lock().unwrap() = "识别中…".into();
+                *self.status.lock_or_recover() = "识别中…".into();
                 self.show_toast("识别中…", 30_000);
-                *self.timing_text.lock().unwrap() = format!("选区 {capture_ms:.0} ms");
-                let at = self.hotkey_at.lock().unwrap().take().unwrap_or_else(Instant::now);
+                *self.timing_text.lock_or_recover() = format!("选区 {capture_ms:.0} ms");
+                let at = self.hotkey_at.lock_or_recover().take().unwrap_or_else(Instant::now);
                 if self
                     .tx_work
                     .send(WorkItem { frame, hotkey_at: at, capture_ms, trigger })
                     .is_err()
                 {
-                    *self.status.lock().unwrap() = "识别线程已退出".into();
+                    *self.status.lock_or_recover() = "识别线程已退出".into();
                     // 不会再有 worker 事件：静默 CLI 直接失败退出，其余情况弹窗展示状态
                     if self.silent {
                         eprintln!("FeatherOCR：识别线程已退出");
@@ -305,7 +332,7 @@ impl Controller {
                 // 静默场景（--silent，或开启「小选区静默复制」且自动复制开启）不能在此弹窗：
                 // 是否静默取决于识别结果的字数，由 handle_worker 在判定 silence == false 后再弹窗。
                 let defer_window = self.silent || {
-                    let cfg = self.config.lock().unwrap();
+                    let cfg = self.config.lock_or_recover();
                     cfg.silent_small && cfg.auto_copy
                 };
                 if !defer_window {
@@ -320,7 +347,7 @@ impl Controller {
                     self.set_quit();
                 }
                 // 取消（无错误）也记一条：取消率/交互成本是真实使用数据的一部分
-                if error.is_none() && self.config.lock().unwrap().usage_log {
+                if error.is_none() && self.config.lock_or_recover().usage_log {
                     telemetry::log(&serde_json::json!({
                         "v": 1,
                         "ts": telemetry::utc_iso_now(),
@@ -330,7 +357,7 @@ impl Controller {
                         "capture_ms": (capture_ms * 10.0).round() / 10.0,
                     }));
                 }
-                *self.status.lock().unwrap() =
+                *self.status.lock_or_recover() =
                     error.map(|e| format!("截图失败：{e}")).unwrap_or_else(|| "已取消".into());
             }
         }
@@ -343,7 +370,7 @@ impl Controller {
                 tracing::info!("识别结束：{end_to_end_ms:.0} ms，ok={}", result.is_ok());
                 // 引导期间（含首启先按快捷键截图）一旦有识别结果，视为已完成引导并切到结果页，
                 // 否则弹出的仍是引导页，用户看不到识别结果。
-                if matches!(*self.view.lock().unwrap(), View::Onboarding) {
+                if matches!(*self.view.lock_or_recover(), View::Onboarding) {
                     self.finish_onboarding();
                 }
                 if std::env::var_os("FEATHEROCR_BENCH_ONCE").is_some() {
@@ -353,26 +380,31 @@ impl Controller {
                     );
                 }
                 let (usage_log, provider, cjk_spaces) = {
-                    let cfg = self.config.lock().unwrap();
+                    let cfg = self.config.lock_or_recover();
                     (cfg.usage_log, cfg.provider.clone(), cfg.insert_cjk_spaces)
                 };
                 let tele = match result {
                     Ok(result) => {
                         let timing = result.timing;
-                        *self.timing_text.lock().unwrap() = format!(
+                        *self.timing_text.lock_or_recover() = format!(
                             "截图→出字 {end_to_end_ms:.0} ms（加载 {:.0} · 检测 {:.0} · 识别 {:.0}）",
                             timing.load_ms, timing.det_ms, timing.rec_ms
                         );
                         let lines = result.text.lines().filter(|l| !l.trim().is_empty()).count();
                         let boxes = result.boxes.len();
-                        let text = result.text;
+                        // 同一份识别结果缓存两种排版：按原行 / 合并段落，结果窗口可一键切换。
+                        let merged = result.text_merged(cjk_spaces);
+                        let text_lines = result.text;
+                        *self.result_lines.lock_or_recover() = text_lines.clone();
+                        *self.result_merged.lock_or_recover() = merged.clone();
+                        let text = if self.merged_view() { merged } else { text_lines };
                         let chars = text.chars().count();
                         // 静默展示判定：
                         // - 命令行静默（--silent）：总静默，且强制复制；
                         // - 小选区静默（自适应展示）：仅当开启且自动复制开启、且选区小/文字少。
                         let small = is_small(meta.w, meta.h, chars);
                         let (auto_copy, silent_small) = {
-                            let cfg = self.config.lock().unwrap();
+                            let cfg = self.config.lock_or_recover();
                             (cfg.auto_copy, cfg.silent_small)
                         };
                         let do_copy = self.silent || auto_copy;
@@ -401,9 +433,9 @@ impl Controller {
                                         }
                                     }
                                 };
-                            *self.status.lock().unwrap() = copy_status;
+                            *self.status.lock_or_recover() = copy_status;
                         } else {
-                            *self.status.lock().unwrap() = if trimmed.is_empty() {
+                            *self.status.lock_or_recover() = if trimmed.is_empty() {
                                 "未识别到文字".into()
                             } else {
                                 "识别完成".into()
@@ -422,8 +454,8 @@ impl Controller {
                             };
                             self.show_toast(&toast_msg, 1800);
                         }
-                        *self.result.lock().unwrap() = text.clone();
-                        *self.error_hint.lock().unwrap() = None;
+                        *self.result.lock_or_recover() = text.clone();
+                        *self.error_hint.lock_or_recover() = None;
                         // 最近截图：供托盘子菜单回看/重新复制
                         if !trimmed.is_empty() {
                             self.push_recent(text.clone(), meta.w, meta.h);
@@ -470,10 +502,12 @@ impl Controller {
                     }
                     Err(err) => {
                         let msg = format!("{err:#}");
-                        *self.status.lock().unwrap() = format!("识别失败：{err}");
+                        *self.status.lock_or_recover() = format!("识别失败：{err}");
                         self.show_toast("识别失败", 2500);
-                        self.result.lock().unwrap().clear();
-                        *self.error_hint.lock().unwrap() = crate::error_hint(&err);
+                        self.result.lock_or_recover().clear();
+                        self.result_lines.lock_or_recover().clear();
+                        self.result_merged.lock_or_recover().clear();
+                        *self.error_hint.lock_or_recover() = crate::error_hint(&err);
                         if self.silent {
                             eprintln!("FeatherOCR：识别失败：{msg}");
                             self.set_exit_code(1);
@@ -513,7 +547,7 @@ impl Controller {
                     let _ = self.save_config();
                     std::process::exit(0);
                 }
-                *self.status.lock().unwrap() = "已卸载模型（空闲）".into();
+                *self.status.lock_or_recover() = "已卸载模型（空闲）".into();
             }
         }
     }
@@ -521,21 +555,21 @@ impl Controller {
     // ---------- 事件排空（两个阶段共用） ----------
 
     pub fn drain_hotkey(&self) {
-        let rx = self.rx_hotkey.lock().unwrap();
+        let rx = self.rx_hotkey.lock_or_recover();
         while rx.try_recv().is_ok() {
             self.on_hotkey();
         }
     }
 
     pub fn drain_ctrl(&self) {
-        let rx = self.rx_ctrl.lock().unwrap();
+        let rx = self.rx_ctrl.lock_or_recover();
         while let Ok(event) = rx.try_recv() {
             self.handle_selection(event);
         }
     }
 
     pub fn drain_worker(&self) {
-        let rx = self.rx_work.lock().unwrap();
+        let rx = self.rx_work.lock_or_recover();
         while let Ok(event) = rx.try_recv() {
             self.handle_worker(event);
         }
@@ -547,7 +581,7 @@ impl Controller {
             match event.id.0.as_str() {
                 MENU_CAPTURE => self.start_selection(Trigger::TrayMenu),
                 MENU_SETTINGS => {
-                    *self.view.lock().unwrap() = View::Settings;
+                    *self.view.lock_or_recover() = View::Settings;
                     self.request_window();
                 }
                 MENU_QUIT => self.set_quit(),
@@ -640,7 +674,7 @@ impl Controller {
     pub fn build_tray(&self, tray: &Mutex<Option<TrayIcon>>) -> anyhow::Result<()> {
         // 托盘已存在：只原地替换菜单，不销毁重建图标——重建会让 Windows 11 托盘图标
         // 短暂消失、溢出区位置被重置。
-        if let Some(existing) = tray.lock().unwrap().as_ref() {
+        if let Some(existing) = tray.lock_or_recover().as_ref() {
             existing.set_menu(Some(Box::new(self.build_menu()?)));
             return Ok(());
         }
@@ -655,9 +689,9 @@ impl Controller {
             .with_tooltip(base_tip.clone())
             .build()
             .context("创建系统托盘失败")?;
-        *tray.lock().unwrap() = Some(new_tray);
+        *tray.lock_or_recover() = Some(new_tray);
         // 新托盘带的是基础 tooltip；缓存同步，下一轮 refresh_tooltip 才能正确判断是否需要更新
-        *self.applied_tooltip.lock().unwrap() = Some(base_tip);
+        *self.applied_tooltip.lock_or_recover() = Some(base_tip);
         Ok(())
     }
 
@@ -670,7 +704,7 @@ impl Controller {
         menu.append(&settings).context("创建托盘菜单失败")?;
 
         // 最近截图子菜单
-        let recent = self.recent.lock().unwrap();
+        let recent = self.recent.lock_or_recover();
         let sub = Submenu::new("最近截图", true);
         if recent.is_empty() {
             let empty =
@@ -705,7 +739,7 @@ impl Controller {
             text = text.chars().take(2000).collect();
         }
         let seq = self.recent_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut recent = self.recent.lock().unwrap();
+        let mut recent = self.recent.lock_or_recover();
         if let Some(front) = recent.front_mut()
             && front.text == text
         {
@@ -722,7 +756,7 @@ impl Controller {
 
     /// 托盘气泡提示：记录待显示内容，由 refresh_tooltip 在下一轮消息泵应用。
     pub fn flash(&self, msg: &str) {
-        *self.flash_tooltip.lock().unwrap() =
+        *self.flash_tooltip.lock_or_recover() =
             Some((msg.to_string(), Instant::now() + FLASH_DURATION));
     }
 
@@ -737,7 +771,7 @@ impl Controller {
     /// 否则恢复基础 tooltip。
     pub fn refresh_tooltip(&self, tray: &Mutex<Option<TrayIcon>>) {
         let tip = {
-            let mut flash = self.flash_tooltip.lock().unwrap();
+            let mut flash = self.flash_tooltip.lock_or_recover();
             if let Some((msg, until)) = flash.as_ref() {
                 if Instant::now() < *until {
                     Some(msg.clone())
@@ -751,11 +785,11 @@ impl Controller {
         };
         let tip = tip.unwrap_or_else(|| self.base_tooltip());
         // 去重：文本与托盘当前生效的一致就不动，避免无谓的 Shell_NotifyIconW(NIM_MODIFY)
-        let mut applied = self.applied_tooltip.lock().unwrap();
+        let mut applied = self.applied_tooltip.lock_or_recover();
         if applied.as_deref() == Some(tip.as_str()) {
             return;
         }
-        if let Some(t) = tray.lock().unwrap().as_ref()
+        if let Some(t) = tray.lock_or_recover().as_ref()
             && t.set_tooltip(Some(tip.as_str())).is_ok()
         {
             *applied = Some(tip);
@@ -765,33 +799,33 @@ impl Controller {
     /// 消息泵下次必须醒来的最长等待：有未过期的气泡提示时返回剩余时间
     /// （到点要恢复基础 tooltip），否则 `None`（可无限期休眠）。
     pub fn tooltip_timeout(&self) -> Option<Duration> {
-        let flash = self.flash_tooltip.lock().unwrap();
+        let flash = self.flash_tooltip.lock_or_recover();
         flash.as_ref().map(|(_, until)| until.saturating_duration_since(Instant::now()))
     }
 
     // ---------- 配置 ----------
 
     pub fn save_config(&self) -> anyhow::Result<()> {
-        self.config.lock().unwrap().save()
+        self.config.lock_or_recover().save()
     }
 
     /// 完成首次引导：标记已引导、持久化并跳到结果页。
     pub fn finish_onboarding(&self) {
         {
-            let mut cfg = self.config.lock().unwrap();
+            let mut cfg = self.config.lock_or_recover();
             cfg.onboarded = true;
             let _ = cfg.save();
         }
-        *self.view.lock().unwrap() = View::Result;
+        *self.view.lock_or_recover() = View::Result;
     }
 
     // ---------- 版本更新 ----------
 
     /// 读取更新源；空则置 Error 并返回 None。
     fn update_base(&self) -> Option<String> {
-        let base = self.config.lock().unwrap().update_url.trim().to_owned();
+        let base = self.config.lock_or_recover().update_url.trim().to_owned();
         if base.is_empty() {
-            *self.update_state.lock().unwrap() =
+            *self.update_state.lock_or_recover() =
                 UpdateState::Error("未配置更新源（设置页填写）".into());
             return None;
         }
@@ -800,7 +834,7 @@ impl Controller {
 
     /// 当前更新状态（供设置页展示）。
     pub fn update_state(&self) -> UpdateState {
-        self.update_state.lock().unwrap().clone()
+        self.update_state.lock_or_recover().clone()
     }
 
     /// 后台检查更新（防重入）。结果写入 `update_state`。
@@ -812,20 +846,20 @@ impl Controller {
             self.update_busy.store(false, Ordering::SeqCst);
             return;
         };
-        *self.update_state.lock().unwrap() = UpdateState::Checking;
+        *self.update_state.lock_or_recover() = UpdateState::Checking;
         let this = self.clone();
         std::thread::spawn(move || {
             match update::check_latest(&base) {
                 CheckOutcome::Available(info) => {
                     tracing::info!("发现新版本 v{}", info.version);
-                    *this.update_state.lock().unwrap() = UpdateState::Available(info);
+                    *this.update_state.lock_or_recover() = UpdateState::Available(info);
                 }
                 CheckOutcome::UpToDate => {
-                    *this.update_state.lock().unwrap() = UpdateState::UpToDate;
+                    *this.update_state.lock_or_recover() = UpdateState::UpToDate;
                 }
                 CheckOutcome::Error(e) => {
                     tracing::warn!("检查更新失败：{e}");
-                    *this.update_state.lock().unwrap() = UpdateState::Error(e);
+                    *this.update_state.lock_or_recover() = UpdateState::Error(e);
                 }
             }
             this.update_busy.store(false, Ordering::SeqCst);
@@ -837,18 +871,18 @@ impl Controller {
         if self.update_busy.swap(true, Ordering::SeqCst) {
             return;
         }
-        let info = match &*self.update_state.lock().unwrap() {
+        let info = match &*self.update_state.lock_or_recover() {
             UpdateState::Available(info) => info.clone(),
             _ => {
                 self.update_busy.store(false, Ordering::SeqCst);
                 return;
             }
         };
-        *self.update_state.lock().unwrap() = UpdateState::Downloading;
+        *self.update_state.lock_or_recover() = UpdateState::Downloading;
         let this = self.clone();
         std::thread::spawn(move || {
             let res = (|| -> anyhow::Result<()> {
-                let base = this.config.lock().unwrap().update_url.trim().to_owned();
+                let base = this.config.lock_or_recover().update_url.trim().to_owned();
                 let data = update::download_zip(&base, &info)?;
                 let root = update::update_root()?;
                 update::unzip_to_stage(&data, &root)?;
@@ -861,7 +895,7 @@ impl Controller {
             })();
             match res {
                 Ok(()) => {
-                    *this.update_state.lock().unwrap() =
+                    *this.update_state.lock_or_recover() =
                         UpdateState::ReadyToRestart { version: info.version.clone() };
                     // 触发替换脚本并退出当前进程：脚本按本进程 PID 轮询等待退出，
                     // 超时才强杀，再覆盖并重启。脚本没能启动时不退出，把错误展示给用户。
@@ -873,19 +907,19 @@ impl Controller {
                             }
                             Err(e) => {
                                 tracing::warn!("启动更新脚本失败：{e:#}");
-                                *this.update_state.lock().unwrap() =
+                                *this.update_state.lock_or_recover() =
                                     UpdateState::Error(format!("启动更新脚本失败：{e:#}"));
                             }
                         },
                         _ => {
-                            *this.update_state.lock().unwrap() =
+                            *this.update_state.lock_or_recover() =
                                 UpdateState::Error("无法定位更新脚本".into());
                         }
                     }
                 }
                 Err(e) => {
                     tracing::warn!("应用更新失败：{e:#}");
-                    *this.update_state.lock().unwrap() = UpdateState::Error(format!("{e:#}"));
+                    *this.update_state.lock_or_recover() = UpdateState::Error(format!("{e:#}"));
                 }
             }
             this.update_busy.store(false, Ordering::SeqCst);

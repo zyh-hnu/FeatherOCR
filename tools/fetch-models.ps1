@@ -1,10 +1,9 @@
-﻿<#
+<#
 .SYNOPSIS
     下载 FeatherOCR 所需的 OCR 模型到 models/ 目录。
 .DESCRIPTION
     来源：RapidOCR 在魔搭（ModelScope）托管的 ONNX 转换版 + PaddleOCR 官方仓库的字典文件。
     已知 SHA256 的文件会做校验；校验失败会删除文件并以非零退出。
-    用 -Mirror GitHub 切换到 Hugging Face 镜像（模型）。
 .EXAMPLE
     pwsh -File tools/fetch-models.ps1
     pwsh -File tools/fetch-models.ps1 -Force    # 已存在的也重新下载

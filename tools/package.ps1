@@ -65,16 +65,22 @@ Copy-Item (Join-Path $root 'FAQ.txt') $stage
     "  - 框选文字 → 识别结果自动复制到剪贴板并弹窗显示",
     "",
     "配置：%APPDATA%\FeatherOCR\config.json（快捷键 / 自动复制 / 推理设备 / 空闲卸载秒数）",
-    "日志：%APPDATA%\FeatherOCR\logs\featherocr.log（按大小轮转，保留最近 5 个）",
+    "日志：%APPDATA%\FeatherOCR\logs\featherocr.log（按大小轮转，保留最近 5 个；程序为 GUI 子系统，运行日志只写该文件，不输出到控制台）",
     "问题排查：见同目录 FAQ.txt",
     "更新：设置页配置更新源（HTTP(S) 或本地路径，含 latest.json 与发行 zip），检查→SHA256 校验→自动重启完成更新",
-    "说明：模型来自 PaddleOCR（Apache-2.0），程序 MIT；详见 LICENSE。",
-    "日志：启动与识别耗时输出到 stderr，可用重定向查看。"
+    "说明：模型来自 PaddleOCR（Apache-2.0），程序 MIT；详见 LICENSE。"
 ) | Set-Content (Join-Path $stage '使用说明.txt') -Encoding UTF8
 
 # ---- 压缩（zip 内含顶层 FeatherOCR 文件夹，解压不会散落）----
 if (Test-Path $zip) { Remove-Item $zip -Force }
-Compress-Archive -Path $stage -DestinationPath $zip
+# 用 .NET ZipFile 显式 UTF-8 条目名 + 最佳压缩：PowerShell 5.1 的 Compress-Archive 对非 ASCII 文件名
+# （使用说明.txt）可能写系统代码页而不置 UTF-8 标志，在其他系统解压会乱码
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip, [System.IO.Compression.CompressionLevel]::Optimal, $true, (New-Object System.Text.UTF8Encoding($false)))
+$za = [System.IO.Compression.ZipFile]::OpenRead($zip)
+try { $names = @($za.Entries | ForEach-Object { $_.FullName }) } finally { $za.Dispose() }
+if ($names -notcontains "$name/使用说明.txt") { throw "打包验证失败：zip 内缺少 $name/使用说明.txt（前几个条目：$(($names | Select-Object -First 5) -join ', ')）" }
+if (@($names | Where-Object { $_ -match '\\' }).Count -gt 0) { throw '打包验证失败：zip 条目名含反斜杠' }
 $zipSize = (Get-Item $zip).Length / 1MB
 Write-Host ("[ok] {0}  {1:N1} MB" -f $zip, $zipSize)
 Get-ChildItem $stage -Recurse -File |

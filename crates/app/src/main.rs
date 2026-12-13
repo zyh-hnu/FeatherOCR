@@ -22,6 +22,7 @@ mod engine_proc;
 mod fonts;
 mod frame_stats;
 mod hotkey;
+mod lock_ext;
 mod logging;
 mod single_instance;
 mod state;
@@ -33,6 +34,7 @@ mod update;
 mod wheel;
 mod worker;
 
+use crate::lock_ext::LockExt;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -136,7 +138,7 @@ fn run() -> Result<i32> {
     // 启动时后台检查更新（仅在配置了更新源且开启自动检查时）。
     // 注意：先读配置并释放锁再触发——check_update 内部会再次读配置，持锁调用会死锁。
     let should_check = {
-        let cfg = ctrl.config.lock().unwrap();
+        let cfg = ctrl.config.lock_or_recover();
         cfg.auto_check_update && !cfg.update_url.trim().is_empty()
     };
     if should_check {
@@ -154,7 +156,7 @@ fn run() -> Result<i32> {
     // 使用埋点：启动事件（版本、托盘就绪耗时、实际注册的快捷键、提供者）
     {
         let (usage_log, provider) = {
-            let cfg = ctrl.config.lock().unwrap();
+            let cfg = ctrl.config.lock_or_recover();
             (cfg.usage_log, cfg.provider.clone())
         };
         if usage_log {
@@ -165,7 +167,7 @@ fn run() -> Result<i32> {
                 "kind": "start",
                 "version": featherocr_engine::VERSION,
                 "tray_ready_ms": (startup_ms * 10.0).round() / 10.0,
-                "hotkey": ctrl.hotkey_text.lock().unwrap().clone(),
+                "hotkey": ctrl.hotkey_text.lock_or_recover().clone(),
                 "provider": provider,
             }));
         }
@@ -180,13 +182,13 @@ fn run() -> Result<i32> {
     // 调试：FEATHEROCR_SHOW_ON_START=1 启动即弹窗（正常启动隐藏在托盘）
     // 首次使用（未完成引导）直接弹出引导页，而不是静默蹲在托盘；之后正常驻留托盘。
     let mut show_now = std::env::var_os("FEATHEROCR_SHOW_ON_START").is_some()
-        || (!silent && !ocr && !ctrl.config.lock().unwrap().onboarded);
+        || (!silent && !ocr && !ctrl.config.lock_or_recover().onboarded);
     if silent {
         show_now = false;
     }
     // 调试：FEATHEROCR_SHOW_ON_START=settings 启动直接打开设置页（滚动/帧耗时实测用）
     if std::env::var("FEATHEROCR_SHOW_ON_START").as_deref() == Ok("settings") {
-        *ctrl.view.lock().unwrap() = state::View::Settings;
+        *ctrl.view.lock_or_recover() = state::View::Settings;
     }
     let bench_once = std::env::var_os("FEATHEROCR_BENCH_ONCE").is_some();
     let mut bench_sessions = 0;
@@ -245,7 +247,7 @@ fn run_gui_session(ctrl: &Shared) -> Result<()> {
         options,
         Box::new(move |cc| {
             fonts::install(&cc.egui_ctx);
-            let theme = ctrl.config.lock().unwrap().theme.clone();
+            let theme = ctrl.config.lock_or_recover().theme.clone();
             ui::apply_visuals(&cc.egui_ctx, &theme);
             // 调试自检：窗口打开 1.5 s 后自动关闭（配合 FEATHEROCR_BENCH_ONCE）
             let auto_close_at = std::env::var_os("FEATHEROCR_BENCH_ONCE")

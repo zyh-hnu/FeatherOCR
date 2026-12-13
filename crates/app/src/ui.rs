@@ -3,6 +3,7 @@
 //! 全部控件（开关、滑块、分段胶囊、图标）均由 `egui::Painter` 矢量绘制，不加载额外位图资源；
 //! 连续交互（滑块拖拽、文本编辑）只在松手或失焦时落盘，避免拖慢主线程。
 
+use crate::lock_ext::LockExt;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -738,7 +739,7 @@ pub struct FeatherApp {
 impl FeatherApp {
     pub fn new(ctrl: Shared, auto_close_at: Option<Instant>) -> Self {
         crate::wheel::reset();
-        let hotkey_saved = ctrl.config.lock().unwrap().hotkey.clone();
+        let hotkey_saved = ctrl.config.lock_or_recover().hotkey.clone();
         Self {
             hotkey_saved,
             ctrl,
@@ -756,7 +757,7 @@ impl FeatherApp {
         if self.hotkey_dirty || self.idle_dirty || self.update_url_dirty {
             if self.hotkey_dirty {
                 // 关窗/切页时输入框里可能还是写到一半的非法值：还原，不落盘
-                let mut c = self.ctrl.config.lock().unwrap();
+                let mut c = self.ctrl.config.lock_or_recover();
                 if crate::hotkey::is_valid(&c.hotkey) {
                     self.hotkey_saved = c.hotkey.clone();
                 } else {
@@ -772,7 +773,7 @@ impl FeatherApp {
 
     fn ui_result(&self, ui: &mut egui::Ui) {
         // ---- 错误指引（模型/dll 缺失等）：柔和提示卡片 ----
-        if let Some(hint) = self.ctrl.error_hint.lock().unwrap().clone() {
+        if let Some(hint) = self.ctrl.error_hint.lock_or_recover().clone() {
             card_frame(ui)
                 .fill(themed(
                     ui,
@@ -842,7 +843,7 @@ impl FeatherApp {
 
         // ---- 识别结果编辑区（单层边框卡片 + 无内框 TextEdit，告别嵌套双框）----
         let editor_h = (ui.available_height() - 48.0).max(140.0);
-        let hint = match self.ctrl.hotkey_text.lock().unwrap().as_deref() {
+        let hint = match self.ctrl.hotkey_text.lock_or_recover().as_deref() {
             Some(k) if !k.is_empty() => {
                 format!(
                     "按 {} 截图取字；识别结果会显示在这里，支持直接编辑与选中复制",
@@ -851,7 +852,7 @@ impl FeatherApp {
             }
             _ => "识别结果会显示在这里，支持直接编辑与选中复制".to_owned(),
         };
-        let mut text = self.ctrl.result.lock().unwrap().clone();
+        let mut text = self.ctrl.result.lock_or_recover().clone();
         let has_text = !text.is_empty();
         let char_count = text.chars().count();
         let editor_id = ui.make_persistent_id("result_text_edit");
@@ -896,7 +897,7 @@ impl FeatherApp {
                 );
             });
         if text_changed {
-            *self.ctrl.result.lock().unwrap() = text;
+            *self.ctrl.result.lock_or_recover() = text;
         }
 
         ui.add_space(10.0);
@@ -904,7 +905,7 @@ impl FeatherApp {
         // ---- 底部操作条：主 CTA + 次要操作 + 字数/耗时 ----
         ui.horizontal(|ui| {
             if accent_button(ui, "重新截图", egui::vec2(96.0, 32.0), 14.0) {
-                *self.ctrl.view.lock().unwrap() = View::Result;
+                *self.ctrl.view.lock_or_recover() = View::Result;
                 self.ctrl.start_selection(Trigger::ResultWindow);
             }
             if ui
@@ -915,11 +916,13 @@ impl FeatherApp {
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
-                let copy_text = self.ctrl.result.lock().unwrap().clone();
+                let copy_text = self.ctrl.result.lock_or_recover().clone();
                 if !copy_text.is_empty() {
                     match arboard::Clipboard::new().and_then(|mut c| c.set_text(copy_text)) {
-                        Ok(()) => *self.ctrl.status.lock().unwrap() = "已复制".into(),
-                        Err(err) => *self.ctrl.status.lock().unwrap() = format!("复制失败：{err}"),
+                        Ok(()) => *self.ctrl.status.lock_or_recover() = "已复制".into(),
+                        Err(err) => {
+                            *self.ctrl.status.lock_or_recover() = format!("复制失败：{err}")
+                        }
                     }
                 }
             }
@@ -929,12 +932,27 @@ impl FeatherApp {
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
             {
-                self.ctrl.result.lock().unwrap().clear();
+                self.ctrl.result.lock_or_recover().clear();
+            }
+            if has_text {
+                // 按原行 / 合并段落：只重跑排版，不重跑模型。
+                let merged = self.ctrl.merged_view();
+                let label = if merged { "合并段落" } else { "按原行" };
+                if ui
+                    .add(egui::Button::new(label).min_size(egui::vec2(76.0, 32.0)))
+                    .on_hover_text(
+                        "切换排版：按原行 / 合并段落（软换行接成一行）。会覆盖结果框里的手动编辑",
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.ctrl.set_merged_view(!merged);
+                }
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let timing = self.ctrl.timing_text.lock().unwrap().clone();
-                let show_timing = self.ctrl.config.lock().unwrap().show_timing;
+                let timing = self.ctrl.timing_text.lock_or_recover().clone();
+                let show_timing = self.ctrl.config.lock_or_recover().show_timing;
                 if !timing.is_empty() {
                     let lbl = if show_timing {
                         egui::RichText::new(&timing).size(12.0).color(text_secondary(ui))
@@ -954,7 +972,7 @@ impl FeatherApp {
 
     /// 首次使用引导：三步（欢迎 → 快捷键 → 试截图），直接绘于主面板内。
     fn ui_onboarding(&mut self, ui: &mut egui::Ui) {
-        let hotkey = self.ctrl.hotkey_text.lock().unwrap().clone();
+        let hotkey = self.ctrl.hotkey_text.lock_or_recover().clone();
         let step = self.onboard_step;
 
         ui.add_space(12.0);
@@ -1103,7 +1121,7 @@ impl FeatherApp {
             mut update_url,
             mut auto_check_update,
         ) = {
-            let c = self.ctrl.config.lock().unwrap();
+            let c = self.ctrl.config.lock_or_recover();
             (
                 c.hotkey.clone(),
                 c.auto_copy,
@@ -1587,7 +1605,7 @@ impl FeatherApp {
                 hotkey = self.hotkey_saved.clone();
                 self.hotkey_dirty = false;
                 commit_hotkey = false;
-                *self.ctrl.status.lock().unwrap() = "快捷键格式无效，已还原".into();
+                *self.ctrl.status.lock_or_recover() = "快捷键格式无效，已还原".into();
             }
         }
         let commit_idle =
@@ -1611,7 +1629,7 @@ impl FeatherApp {
             || update_url != prev_update_url;
 
         if any_memory_update {
-            let mut c = self.ctrl.config.lock().unwrap();
+            let mut c = self.ctrl.config.lock_or_recover();
             c.hotkey = hotkey.clone();
             c.auto_copy = auto_copy;
             c.silent_small = silent_small;
@@ -1636,11 +1654,11 @@ impl FeatherApp {
                 || provider != prev_provider
                 || commit_idle;
             if let Err(err) = self.ctrl.save_config() {
-                *self.ctrl.status.lock().unwrap() = format!("保存配置失败：{err}");
+                *self.ctrl.status.lock_or_recover() = format!("保存配置失败：{err}");
             } else if needs_restart {
-                *self.ctrl.status.lock().unwrap() = "已保存（部分选项重启生效）".into();
+                *self.ctrl.status.lock_or_recover() = "已保存（部分选项重启生效）".into();
             } else {
-                *self.ctrl.status.lock().unwrap() = "已保存".into();
+                *self.ctrl.status.lock_or_recover() = "已保存".into();
             }
         }
 
@@ -1651,7 +1669,7 @@ impl FeatherApp {
             match autostart::set_enabled(on) {
                 Ok(()) => self.autostart = on,
                 Err(err) => {
-                    *self.ctrl.status.lock().unwrap() = format!("设置开机自启失败：{err:#}");
+                    *self.ctrl.status.lock_or_recover() = format!("设置开机自启失败：{err:#}");
                 }
             }
         }
@@ -1683,7 +1701,7 @@ impl eframe::App for FeatherApp {
         // （文本框里按 Esc 只是让它失焦，第二次 Esc 才关窗）。
         if ctx.input(|i| i.key_pressed(egui::Key::Escape))
             && ctx.memory(|m| m.focused().is_none())
-            && *self.ctrl.view.lock().unwrap() != View::Onboarding
+            && *self.ctrl.view.lock_or_recover() != View::Onboarding
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -1714,7 +1732,7 @@ impl FeatherApp {
         let panel =
             egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::symmetric(18, 14));
         egui::CentralPanel::default().frame(panel).show(ui, |ui| {
-            let view = *self.ctrl.view.lock().unwrap();
+            let view = *self.ctrl.view.lock_or_recover();
             if view == View::Onboarding {
                 self.ui_onboarding(ui);
                 return;
@@ -1750,10 +1768,10 @@ impl FeatherApp {
                     && next_view != view
                 {
                     self.flush_pending_saves();
-                    *self.ctrl.view.lock().unwrap() = next_view;
+                    *self.ctrl.view.lock_or_recover() = next_view;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let status = self.ctrl.status.lock().unwrap().clone();
+                    let status = self.ctrl.status.lock_or_recover().clone();
                     status_pill(ui, &status);
                 });
             });
@@ -1761,7 +1779,7 @@ impl FeatherApp {
             hairline(ui);
             ui.add_space(8.0);
 
-            let current_view = *self.ctrl.view.lock().unwrap();
+            let current_view = *self.ctrl.view.lock_or_recover();
             match current_view {
                 View::Onboarding => self.ui_onboarding(ui),
                 View::Result => self.ui_result(ui),

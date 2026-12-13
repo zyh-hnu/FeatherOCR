@@ -78,7 +78,7 @@ static PENDING_CONFIRM: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// 调试用：预置一个选区矩形（客户区坐标），下一轮消息循环生效并重绘。
 /// 供 `cargo run -p featherocr-capture --example select -- --demo` 可视化验证。
 pub fn debug_set_selection(rect: (i32, i32, i32, i32)) {
-    *PENDING_SELECTION.lock().unwrap() = Some(rect);
+    *PENDING_SELECTION.lock().unwrap_or_else(|e| e.into_inner()) = Some(rect);
 }
 
 /// 调试用：把当前选区标记为确认（等效于用户松开鼠标），capture_selection 随即返回。
@@ -281,6 +281,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let p = cursor(hwnd);
                     state.start = Some(p);
                     state.current = p;
+                    // SAFETY: hwnd 是本窗口过程收到的有效窗口句柄，且在窗口所属线程的消息回调内调用。
                     unsafe { SetCapture(hwnd) };
                 }
             });
@@ -306,6 +307,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     && let Some(start) = state.start
                 {
                     state.current = cursor(hwnd);
+                    // SAFETY: 在窗口所属线程的消息回调内释放本线程的鼠标捕获；无捕获时调用也无副作用。
                     unsafe { ReleaseCapture().ok() };
                     let (l, t, r, b) = normalized(start, state.current);
                     if r - l >= MIN_SELECT && b - t >= MIN_SELECT {
@@ -346,9 +348,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_DESTROY => {
+            // SAFETY: WM_DESTROY 在窗口所属线程的消息循环内处理，向本线程消息队列投递退出消息。
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
+        // SAFETY: 参数原样来自系统回调（hwnd/msg/wparam/lparam），转交默认窗口过程处理。
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
@@ -654,7 +658,9 @@ pub fn capture_selection_with(opts: &CaptureOptions) -> Result<Option<Frame>> {
                 prev_lbutton = lbutton;
 
                 // 调试钩子：预置选区（examples/select --demo 可视化验证渲染）
-                if let Some((l, t, r, b)) = PENDING_SELECTION.lock().unwrap().take() {
+                if let Some((l, t, r, b)) =
+                    PENDING_SELECTION.lock().unwrap_or_else(|e| e.into_inner()).take()
+                {
                     OVERLAY.with(|cell| {
                         if let Some(state) = cell.borrow_mut().as_mut() {
                             state.start = Some((l, t));

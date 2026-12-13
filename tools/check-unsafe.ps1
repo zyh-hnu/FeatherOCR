@@ -50,6 +50,9 @@ $unsafeWhitelist = @(
 # unsafe 的实际语法形态：unsafe 块 / unsafe fn / unsafe impl / unsafe trait / 豁免属性
 $unsafePattern = 'allow\(unsafe_code\)|unsafe\s*(\{|fn|impl|trait)'
 
+# 需要 SAFETY 注释的真实 unsafe 语法（不含 allow 属性本身）
+$unsafeSyntax = 'unsafe\s*(\{|fn|impl|trait)'
+
 function ToRel([string]$path) {
     return ($path.Substring($root.Length + 1) -replace '\\', '/')
 }
@@ -70,16 +73,29 @@ $files = Get-ChildItem -Path (Join-Path $root 'crates') -Recurse -Filter '*.rs'
 $used = New-Object System.Collections.Generic.HashSet[string]
 foreach ($f in $files) {
     $rel = ToRel $f.FullName
-    $hasUnsafe = Select-String -Path $f.FullName -Pattern $unsafePattern
+    $lines = @(Get-Content -LiteralPath $f.FullName -Encoding UTF8)
+    $hasUnsafe = $false
+    foreach ($l in $lines) { if ($l -match $unsafePattern) { $hasUnsafe = $true; break } }
     if (-not $hasUnsafe) { continue }
     $used.Add($rel) | Out-Null
     if ($unsafeWhitelist -notcontains $rel) {
         $errors.Add("$rel 含 unsafe 或 allow(unsafe_code)，但不在白名单里（tools/check-unsafe.ps1）")
     }
-    # 规则 3：有 unsafe 的文件必须有 SAFETY 注释
-    if (-not (Select-String -Path $f.FullName -Pattern 'SAFETY' -Quiet)) {
-        $errors.Add("$rel 含 unsafe 但没有 SAFETY 注释（每个 unsafe 块都应说明理由）")
+    # 规则 3：每一处 unsafe 都要有 SAFETY 注释（该行前 8 行到后 2 行内），而不是整个文件出现一次就算
+    $sites = 0
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        if ($line.TrimStart().StartsWith('//')) { continue }
+        if ($line -notmatch $unsafeSyntax) { continue }
+        $sites++
+        $from = [Math]::Max(0, $i - 8)
+        $to = [Math]::Min($lines.Count - 1, $i + 2)
+        $window = $lines[$from..$to] -join "`n"
+        if ($window -cnotmatch 'SAFETY|# Safety') {
+            $errors.Add(("{0}:{1} unsafe 处缺少 SAFETY 注释（须在其前 8 行或后 2 行内说明理由）：{2}" -f $rel, ($i + 1), $line.Trim()))
+        }
     }
+    if ($sites -eq 0 -and $hasUnsafe) { $unsafeSitesNote = $true }
 }
 
 # --- 白名单反向检查：列出的文件必须真实存在 ---
