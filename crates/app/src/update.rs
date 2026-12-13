@@ -96,6 +96,10 @@ fn is_http(base: &str) -> bool {
 const MAX_MANIFEST_BYTES: u64 = 1 << 20;
 /// 发行 zip 大小上限（1 GiB）。
 const MAX_ZIP_BYTES: u64 = 1 << 30;
+/// 解压后总字节数上限（2 GiB），防 Zip Bomb：压缩包本身小，解出来却能撑爆磁盘。
+const MAX_UNZIPPED_BYTES: u64 = 2 << 30;
+/// ZIP 条目数上限。
+const MAX_ZIP_ENTRIES: usize = 20_000;
 
 /// HTTP(S) GET，返回响应体。https 使用系统 TLS（SChannel），信任 Windows 证书库。
 /// `what` 仅用于错误信息（如「HTTP 请求」「下载」）。
@@ -181,6 +185,20 @@ pub fn update_root() -> Result<PathBuf> {
 
 /// 把 ZIP 解压到 `stage/`，并剥掉顶层单文件夹（发行包布局）。
 pub fn unzip_to_stage(zip_bytes: &[u8], root: &Path) -> Result<PathBuf> {
+    unzip_to_stage_limited(zip_bytes, root, MAX_UNZIPPED_BYTES)
+}
+
+/// 路径是否只由普通分量组成（拒绝 `..`、根、盘符前缀，以及带 `:` 的分量——NTFS 备用数据流）。
+fn is_safe_relative(rel: &Path) -> bool {
+    rel.components().all(|c| match c {
+        std::path::Component::Normal(s) => !s.to_string_lossy().contains(':'),
+        std::path::Component::CurDir => true,
+        _ => false,
+    })
+}
+
+/// 同 [`unzip_to_stage`]，`max_total` 为解压后总字节数上限。
+fn unzip_to_stage_limited(zip_bytes: &[u8], root: &Path, max_total: u64) -> Result<PathBuf> {
     let stage = root.join("stage");
     if stage.exists() {
         fs::remove_dir_all(&stage).context("清理旧 stage 失败")?;
@@ -189,18 +207,25 @@ pub fn unzip_to_stage(zip_bytes: &[u8], root: &Path) -> Result<PathBuf> {
 
     let reader = std::io::Cursor::new(zip_bytes);
     let mut archive = zip::ZipArchive::new(reader).context("ZIP 解析失败")?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        bail!("ZIP 条目过多：{}（上限 {MAX_ZIP_ENTRIES}）", archive.len());
+    }
+    let mut total: u64 = 0;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).context("读取 ZIP 条目失败")?;
         let name = entry.name().context("ZIP 条目名无效")?.to_string();
-        // 防止路径穿越
-        let rel = Path::new(&name);
-        if rel
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
-        {
+        // 防止路径穿越，两层检查：
+        // 1) 先对原始条目名做严格检查：只放行普通分量，盘符前缀（C:/、C:x）、根、`..`、
+        //    带 `:` 的分量（NTFS 备用数据流）一律拒绝。zip 库的 enclosed_name 对前导根 / 盘符
+        //    是“剥掉”而不是拒绝（`C:/evil.txt` → `evil.txt`），所以不能单独依赖它；
+        // 2) 再交给 enclosed_name 兜底（Windows 保留设备名、结尾点 / 空格、`\0` 等）。
+        if !is_safe_relative(Path::new(&name)) {
             bail!("ZIP 含非法路径：{name}");
         }
-        let out_path = stage.join(rel);
+        let Some(rel) = entry.enclosed_name() else {
+            bail!("ZIP 含非法路径：{name}");
+        };
+        let out_path = stage.join(&rel);
         if entry.is_dir() {
             fs::create_dir_all(&out_path).ok();
         } else {
@@ -209,7 +234,14 @@ pub fn unzip_to_stage(zip_bytes: &[u8], root: &Path) -> Result<PathBuf> {
             }
             let mut f = fs::File::create(&out_path)
                 .with_context(|| format!("创建 {} 失败", out_path.display()))?;
-            std::io::copy(&mut entry, &mut f).context("解压写入失败")?;
+            // 以实际读到的字节数计总量（不信任条目头里声明的大小）；多读 1 字节用来判断是否越界。
+            let remaining = max_total.saturating_sub(total);
+            let n = std::io::copy(&mut (&mut entry).take(remaining + 1), &mut f)
+                .context("解压写入失败")?;
+            total += n;
+            if total > max_total {
+                bail!("ZIP 解压后总大小超过上限（{max_total} 字节），已中止");
+            }
         }
     }
 
@@ -228,7 +260,7 @@ pub fn unzip_to_stage(zip_bytes: &[u8], root: &Path) -> Result<PathBuf> {
     Ok(stage)
 }
 
-/// apply-update.bat 模板（`@TARGET@` / `@PID@` 由 [`write_apply_bat`] 替换）。
+/// apply-update.bat 模板（`@TARGET@` / `@EXE@` / `@PID@` 由 [`write_apply_bat`] 替换）。
 ///
 /// 设计要点：
 /// - 第二行 `chcp 65001`：文件以无 BOM 的 UTF-8 写出，安装路径含中文也能被 cmd 正确解析；
@@ -266,7 +298,7 @@ goto launch
 :fail
 echo %date% %time% xcopy failed, stage kept >> "%~dp0apply-update.log"
 :launch
-start "" "%TARGET%\featherocr-app.exe"
+start "" "%TARGET%\@EXE@"
 del "%~f0" >nul 2>&1
 "#;
 
@@ -279,14 +311,30 @@ fn bat_escape(s: &str) -> String {
 ///
 /// `exe_dir` 是当前运行 exe 所在目录；新版内容位于 `root/stage`；`pid` 是要等待退出的当前进程。
 /// 文件为 UTF-8（无 BOM）+ CRLF，配合脚本里的 `chcp 65001`。
-pub fn write_apply_bat(root: &Path, exe_dir: &Path, pid: u32) -> Result<PathBuf> {
+pub fn write_apply_bat(root: &Path, exe_dir: &Path, exe_name: &str, pid: u32) -> Result<PathBuf> {
     let bat = root.join("apply-update.bat");
     let content = APPLY_BAT_TEMPLATE
+        .replace("@EXE@", &bat_escape(exe_name))
         .replace("@TARGET@", &bat_escape(&exe_dir.display().to_string()))
         .replace("@PID@", &pid.to_string())
         .replace('\n', "\r\n");
     fs::write(&bat, content).with_context(|| format!("写入 {} 失败", bat.display()))?;
     Ok(bat)
+}
+
+/// 安装目录是否可写（写一个探针文件再删掉）。
+/// `Program Files` 等目录没有管理员权限时 xcopy 会静默失败，所以在下载前先探测，
+/// 不可写就直接给界面一条可操作的错误，而不是下载完又悄悄拉起旧版。
+pub fn ensure_dir_writable(dir: &Path) -> Result<()> {
+    let probe = dir.join(format!(".featherocr-write-test-{}", std::process::id()));
+    fs::write(&probe, b"").with_context(|| {
+        format!(
+            "安装目录 {} 不可写（可能需要管理员权限）：请以管理员身份运行本程序，或手动下载并覆盖",
+            dir.display()
+        )
+    })?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
 }
 
 /// 启动 apply-update.bat：脱离当前进程、不弹控制台窗口。
@@ -445,7 +493,8 @@ mod tests {
     fn write_bat_contains_expected() {
         let tmp = TempDir::new("bat");
         fs::create_dir_all(tmp.path("stage")).unwrap();
-        let bat = write_apply_bat(&tmp.0, &PathBuf::from("C:\\App\\Fe 中文%x%"), 4242).unwrap();
+        let dir = PathBuf::from("C:\\App\\Fe 中文%x%");
+        let bat = write_apply_bat(&tmp.0, &dir, "featherocr-app.exe", 4242).unwrap();
         let bytes = fs::read(&bat).unwrap();
         assert!(bytes.starts_with(b"@echo off\r\nchcp 65001"), "无 BOM，首行即 @echo off");
         let text = String::from_utf8(bytes).expect("bat 应为合法 UTF-8");
@@ -461,6 +510,22 @@ mod tests {
     }
 
     #[test]
+    fn bat_uses_actual_exe_name() {
+        let tmp = TempDir::new("bat-exe");
+        let bat = write_apply_bat(&tmp.0, &PathBuf::from("C:\\App"), "My OCR.exe", 1).unwrap();
+        let text = fs::read_to_string(bat).unwrap();
+        assert!(text.contains("start \"\" \"%TARGET%\\My OCR.exe\""));
+        assert!(!text.contains("@EXE@"), "占位符必须被替换");
+    }
+
+    #[test]
+    fn dir_writable_check() {
+        let tmp = TempDir::new("w");
+        assert!(ensure_dir_writable(&tmp.0).is_ok());
+        assert!(ensure_dir_writable(&tmp.path("no-such-dir")).is_err());
+    }
+
+    #[test]
     fn bat_escape_doubles_percent() {
         assert_eq!(bat_escape("C:\\a%b%"), "C:\\a%%b%%");
         assert_eq!(bat_escape("plain"), "plain");
@@ -471,6 +536,48 @@ mod tests {
         // https 更新源依赖系统 TLS；至少保证连接器能初始化（不触网）。
         assert!(native_tls::TlsConnector::new().is_ok());
         assert!(is_http("HTTPS://example.com/x"));
+    }
+
+    fn zip_with_entry(name: &str, body: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file(name, opts).unwrap();
+            zip.write_all(body).unwrap();
+            zip.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    #[test]
+    fn unzip_rejects_unsafe_paths() {
+        for name in [
+            "../evil.txt",
+            "a/../../evil.txt",
+            "C:/evil.txt",
+            "C:evil.txt",
+            "/abs.txt",
+            "a/b:stream",
+        ] {
+            let tmp = TempDir::new("evil");
+            let root = tmp.path("r");
+            fs::create_dir_all(&root).unwrap();
+            assert!(unzip_to_stage(&zip_with_entry(name, b"x"), &root).is_err(), "应拒绝 {name}");
+            assert!(!tmp.path("evil.txt").exists(), "{name} 不应写出 stage 之外");
+        }
+    }
+
+    #[test]
+    fn unzip_enforces_total_size_limit() {
+        let tmp = TempDir::new("bomb");
+        let root = tmp.path("r");
+        fs::create_dir_all(&root).unwrap();
+        let z = zip_with_entry("a.bin", &[0u8; 4096]);
+        assert!(unzip_to_stage_limited(&z, &root, 1024).is_err(), "超过上限应中止");
+        assert!(unzip_to_stage_limited(&z, &root, 8192).is_ok(), "上限内正常解压");
+        assert!(is_safe_relative(Path::new("models/pp-ocrv5-mobile/.gitkeep")));
     }
 
     // ---- helpers ----

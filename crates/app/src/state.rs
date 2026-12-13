@@ -971,14 +971,19 @@ impl Controller {
         std::thread::spawn(move || {
             let res = (|| -> anyhow::Result<()> {
                 let base = this.config.lock_or_recover().update_url.trim().to_owned();
+                let exe = std::env::current_exe()?;
+                let exe_dir =
+                    exe.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+                let exe_name = exe
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "featherocr-app.exe".into());
+                // 先确认能写安装目录再下载：没权限时 xcopy 会静默失败并拉起旧版，用户毫无提示。
+                update::ensure_dir_writable(&exe_dir)?;
                 let data = update::download_zip(&base, &info)?;
                 let root = update::update_root()?;
                 update::unzip_to_stage(&data, &root)?;
-                let exe_dir = std::env::current_exe()?
-                    .parent()
-                    .map(|p| p.to_path_buf())
-                    .unwrap_or_else(|| PathBuf::from("."));
-                update::write_apply_bat(&root, &exe_dir, std::process::id())?;
+                update::write_apply_bat(&root, &exe_dir, &exe_name, std::process::id())?;
                 Ok(())
             })();
             match res {
