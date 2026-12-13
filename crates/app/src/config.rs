@@ -57,7 +57,9 @@ impl Default for Config {
             auto_copy: true,
             silent_small: true,
             provider: "cpu".into(),
-            idle_unload_secs: 60,
+            // 引擎在子进程里，空闲超时即整个进程退出归还内存；按下快捷键时会并行预热，
+            // 重载时间被「拖选区」的交互掩盖，所以可以取得比较短。
+            idle_unload_secs: 15,
             warmup: true,
             models_dir: None,
             ort_dll_cpu: None,
@@ -114,7 +116,7 @@ mod tests {
         assert!(c.auto_copy);
         assert!(c.silent_small, "小选区静默复制默认开启");
         assert_eq!(c.provider, "cpu");
-        assert_eq!(c.idle_unload_secs, 60);
+        assert_eq!(c.idle_unload_secs, 15);
         assert!(c.warmup, "启动预热默认开启");
         assert!(c.models_dir.is_none(), "路径缓存默认空（首次启动解析）");
         assert!(c.insert_cjk_spaces, "默认应开启中西文空格后处理");

@@ -1413,10 +1413,10 @@ impl FeatherApp {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                         for (secs, label) in [
                             (0u64, "从不"),
+                            (15, "15 秒"),
                             (30, "30 秒"),
                             (60, "1 分钟"),
                             (180, "3 分钟"),
-                            (300, "5 分钟"),
                             (600, "10 分钟"),
                         ] {
                             if preset_chip(ui, label, idle_unload_secs == secs) {
@@ -1428,7 +1428,7 @@ impl FeatherApp {
 
                     ui.label(
                         egui::RichText::new(
-                            "空闲超时后卸载模型以回落常驻内存；再次识别会多花约 0.4 s 重载（0 = 从不卸载，重启生效）。",
+                            "空闲超时后识别引擎进程整体退出，内存全部归还；按下快捷键时会提前重新启动，重载时间与拖选区重叠（0 = 从不退出，重启生效）。",
                         )
                         .size(11.8)
                         .color(text_secondary(ui)),
