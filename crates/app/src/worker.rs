@@ -195,6 +195,16 @@ pub enum WorkMsg {
     /// 预热：让引擎子进程提前启动并加载模型（用户按下快捷键、还在拖选区时发出，
     /// 把模型加载时间藏在交互里）。
     Prewarm,
+    /// 设置热更新：空闲退出秒数、中西文补空格、推理设备 / dll（改动后无需重启）。
+    Reconfigure(Box<Reconfig>),
+}
+
+/// 工作线程可热更新的设置快照（由 [`WorkTx::reconfigure`] 生成）。
+pub struct Reconfig {
+    /// 新的引擎配置；路径解析失败（如模型目录丢失）时为 `None`，保持旧引擎配置。
+    engine: Option<EngineConfig>,
+    idle_secs: u64,
+    insert_cjk_spaces: bool,
 }
 
 /// 工作线程的发送端（可克隆）。
@@ -204,6 +214,24 @@ pub struct WorkTx(Sender<WorkMsg>);
 impl WorkTx {
     pub fn send(&self, item: WorkItem) -> Result<(), std::sync::mpsc::SendError<WorkMsg>> {
         self.0.send(WorkMsg::Item(item))
+    }
+
+    /// 把最新的识别设置推给工作线程，立即生效（无需重启）：
+    /// 空闲退出秒数、补空格开关直接替换；推理设备 / dll 变化时关闭旧引擎，下次识别按新配置重建。
+    /// 路径解析失败（如模型目录丢失）时只更新前两项，引擎配置保持不变。
+    pub fn reconfigure(&self, config: &Config) {
+        let engine = match build_config(config) {
+            Ok(e) => Some(e),
+            Err(e) => {
+                tracing::warn!("应用推理设置失败（保持原引擎配置）：{e}");
+                None
+            }
+        };
+        let _ = self.0.send(WorkMsg::Reconfigure(Box::new(Reconfig {
+            engine,
+            idle_secs: config.idle_unload_secs,
+            insert_cjk_spaces: config.insert_cjk_spaces,
+        })));
     }
 
     /// 通知工作线程提前准备引擎（失败无影响：识别时会再按需启动）。
@@ -227,6 +255,24 @@ impl Backend {
     fn new(cfg: EngineConfig) -> Self {
         let use_local = std::env::var_os("FEATHEROCR_ENGINE_INPROC").is_some();
         Self { cfg, child: None, local: None, use_local, scratch: Scratch::default() }
+    }
+
+    /// 应用新的引擎配置。推理设备 / ort dll 没变就什么都不做；变了就丢弃旧子进程与进程内引擎
+    /// （旧引擎的内存随进程退出归还），下次识别或快捷键预热按新配置重建。
+    fn reconfigure(&mut self, cfg: EngineConfig) {
+        if !engine_changed(&self.cfg, &cfg) {
+            return;
+        }
+        tracing::info!(
+            "推理配置变更（{} → {}），重建识别引擎",
+            self.cfg.provider.as_str(),
+            cfg.provider.as_str()
+        );
+        self.child = None;
+        self.local = None;
+        self.cfg = cfg;
+        // 子进程曾因启动失败降级为进程内模式时，给新配置一次重新起子进程的机会。
+        self.use_local = std::env::var_os("FEATHEROCR_ENGINE_INPROC").is_some();
     }
 
     /// 引擎当前是否占用内存（子进程在运行 / 进程内模型已加载）。
@@ -280,27 +326,44 @@ impl Backend {
         }
     }
 
-    /// 启动预热：加载后立即退出/卸载。让 ORT dll 与模型页落进系统文件缓存，
-    /// 首次真实截图的重载成本从约 370 ms 降到约 100 ms。
-    fn warmup(&mut self) {
-        match self.ensure_child() {
-            Some(_) => {
-                if let Some(c) = self.child.as_mut() {
-                    let _ = c.prewarm().and_then(|()| c.sync());
-                }
-                self.child = None;
-                tracing::debug!("预热完成（子进程已退出），模型页留在文件缓存");
-            }
-            None => {
-                let eng = self.local.get_or_insert_with(|| Engine::new(self.cfg.clone()));
-                match eng.load(false) {
-                    Ok(()) => {
-                        eng.unload();
-                        tracing::debug!("预热完成（已卸载），模型页留在文件缓存");
+    /// 启动预热：只把 ORT dll 与模型文件顺序读一遍，让它们进入系统文件缓存。
+    /// 不再拉起子进程、不创建 ORT 会话（原做法要完整建一遍再丢弃，有 CPU 尖峰，
+    /// 用户启动后立刻截图时识别线程还要等它建/毁完）。读文件放在独立线程，不占用识别线程。
+    fn warmup(&self) {
+        let m = &self.cfg.models;
+        let mut files: Vec<PathBuf> = Vec::new();
+        if let Some(dll) = &self.cfg.ort_dll {
+            files.push(dll.clone());
+        }
+        for name in
+            [Some(&m.det), Some(&m.rec), Some(&m.dict), m.cls.as_ref()].into_iter().flatten()
+        {
+            files.push(self.cfg.models_dir.join(name));
+        }
+        let spawned =
+            std::thread::Builder::new().name("featherocr-prefetch".into()).spawn(move || {
+                use std::io::Read;
+                let t0 = Instant::now();
+                let mut buf = vec![0u8; 1 << 20];
+                let mut bytes = 0u64;
+                for p in &files {
+                    let Ok(mut f) = std::fs::File::open(p) else { continue };
+                    while let Ok(n) = f.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        bytes += n as u64;
                     }
-                    Err(e) => tracing::warn!("预热失败（首次识别时再加载）：{e}"),
                 }
-            }
+                tracing::debug!(
+                    "预读完成：{} 个文件 {:.1} MB，{:.0} ms",
+                    files.len(),
+                    bytes as f64 / 1_048_576.0,
+                    t0.elapsed().as_secs_f32() * 1000.0
+                );
+            });
+        if let Err(e) = spawned {
+            tracing::warn!("启动预读线程失败（首次识别时再加载）：{e}");
         }
     }
 
@@ -345,10 +408,15 @@ impl Backend {
     }
 }
 
+/// 两份引擎配置是否需要重建引擎（运行中用户能改的只有推理设备与 onnxruntime dll）。
+fn engine_changed(a: &EngineConfig, b: &EngineConfig) -> bool {
+    a.provider != b.provider || a.ort_dll != b.ort_dll
+}
+
 fn run(
     engine_config: EngineConfig,
-    idle_secs: u64,
-    insert_cjk_spaces: bool,
+    mut idle_secs: u64,
+    mut insert_cjk_spaces: bool,
     warmup: bool,
     rx: Receiver<WorkMsg>,
     tx: Sender<WorkerEvent>,
@@ -380,6 +448,15 @@ fn run(
                 prewarmed_at = Some(Instant::now());
                 backend.prewarm();
                 last_work = Some(Instant::now());
+            }
+            Ok(WorkMsg::Reconfigure(r)) => {
+                // 空闲秒数每轮循环都会重新读取，下一轮即按新值计时；
+                // 补空格开关对之后的每一帧生效。
+                idle_secs = r.idle_secs;
+                insert_cjk_spaces = r.insert_cjk_spaces;
+                if let Some(engine) = r.engine {
+                    backend.reconfigure(engine);
+                }
             }
             Ok(WorkMsg::Item(item)) => {
                 let picked_up = Instant::now();
@@ -431,4 +508,23 @@ fn run(
 /// 基准模式用：在当前进程内直接构造引擎（不启动线程）。
 pub fn engine_for_bench(config: &Config) -> anyhow::Result<Engine> {
     Ok(Engine::new(build_config(config)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_changed_only_for_provider_or_dll() {
+        let base = EngineConfig::new(PathBuf::from("models"));
+        assert!(!engine_changed(&base, &base.clone()), "配置没变不重建");
+
+        let mut dml = base.clone();
+        dml.provider = Provider::DirectMl;
+        assert!(engine_changed(&base, &dml), "切换推理设备要重建引擎");
+
+        let mut dll = base.clone();
+        dll.ort_dll = Some(PathBuf::from("custom-onnxruntime.dll"));
+        assert!(engine_changed(&base, &dll), "换 dll 要重建引擎");
+    }
 }

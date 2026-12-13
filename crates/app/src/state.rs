@@ -104,6 +104,8 @@ pub struct Controller {
 
     selecting: AtomicBool,
     hotkey_at: Mutex<Option<Instant>>,
+    /// 最近一次成功写盘的配置 JSON：内容没变就不重复写 config.json（关窗等处会反复调用保存）。
+    saved_json: Mutex<String>,
     quit: AtomicBool,
     window_request: AtomicBool,
     /// 命令行静默模式的进程退出码（0 成功 / 1 错误 / 2 取消选区）。
@@ -122,6 +124,8 @@ pub struct Controller {
     /// Shell_NotifyIconW；重建托盘时重置为新托盘的基础 tooltip）。
     applied_tooltip: Mutex<Option<String>>,
     tx_work: crate::worker::WorkTx,
+    /// 全局快捷键线程的控制柄（改快捷键时热重新注册；静默模式 / 初始化失败为 None）。
+    hotkey_ctl: Option<crate::hotkey::HotkeyHandle>,
     tx_ctrl: Sender<SelectionDone>,
     rx_ctrl: Mutex<Receiver<SelectionDone>>,
     rx_hotkey: Mutex<Receiver<()>>,
@@ -146,8 +150,8 @@ impl Controller {
         // 全局快捷键线程（WM_HOTKEY 只投递给注册线程，见 hotkey.rs）。
         // 静默 CLI 是短命进程，无需注册快捷键，也避免与常驻实例冲突。
         let (tx_hotkey, rx_hotkey) = std::sync::mpsc::channel::<()>();
-        let hotkey_text =
-            if silent { None } else { crate::hotkey::spawn(&config.hotkey, tx_hotkey)? };
+        let (hotkey_text, hotkey_ctl) =
+            if silent { (None, None) } else { crate::hotkey::spawn(&config.hotkey, tx_hotkey)? };
 
         let (tx_ctrl, rx_ctrl) = std::sync::mpsc::channel::<SelectionDone>();
         let initial_view = if silent || config.onboarded { View::Result } else { View::Onboarding };
@@ -175,6 +179,7 @@ impl Controller {
             silent,
             selecting: AtomicBool::new(false),
             hotkey_at: Mutex::new(None),
+            saved_json: Mutex::new(String::new()),
             quit: AtomicBool::new(false),
             window_request: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
@@ -185,6 +190,7 @@ impl Controller {
             flash_tooltip: Mutex::new(None),
             applied_tooltip: Mutex::new(None),
             tx_work,
+            hotkey_ctl,
             tx_ctrl,
             rx_ctrl: Mutex::new(rx_ctrl),
             rx_hotkey: Mutex::new(rx_hotkey),
@@ -837,10 +843,56 @@ impl Controller {
         flash.as_ref().map(|(_, until)| until.saturating_duration_since(Instant::now()))
     }
 
+    /// 把最新的识别设置（空闲退出秒数、中西文补空格、推理设备）推给工作线程，立即生效。
+    pub fn apply_worker_settings(&self) {
+        let cfg = self.config.lock_or_recover();
+        self.tx_work.reconfigure(&cfg);
+    }
+
+    /// 让全局快捷键热生效：在快捷键线程里注销旧键、注册新键。
+    /// 新键被占用 / 无效时保留旧键并在状态栏提示；成功后重建托盘以刷新提示里的快捷键文本。
+    pub fn apply_hotkey(&self, text: &str) {
+        if self.silent {
+            return;
+        }
+        let Some(ctl) = self.hotkey_ctl.as_ref() else {
+            *self.status.lock_or_recover() = "快捷键线程不可用，请用托盘菜单截图".into();
+            return;
+        };
+        match ctl.rebind(text) {
+            Some(active) => {
+                let shown = crate::hotkey::pretty(&active);
+                *self.hotkey_text.lock_or_recover() = Some(active);
+                *self.status.lock_or_recover() = format!("已保存 · 快捷键 {shown} 已生效");
+                self.tray_request.store(true, Ordering::SeqCst);
+            }
+            None => {
+                let wanted = crate::hotkey::pretty(text);
+                let current = self.hotkey_text.lock_or_recover().clone();
+                *self.status.lock_or_recover() = match current {
+                    Some(t) => format!(
+                        "快捷键 {wanted} 无法注册（被占用或无效），仍使用 {}",
+                        crate::hotkey::pretty(&t)
+                    ),
+                    None => format!("快捷键 {wanted} 无法注册（被占用或无效），请换一个"),
+                };
+            }
+        }
+    }
+
     // ---------- 配置 ----------
 
+    /// 保存配置；与上次成功写盘的内容完全一致时跳过（不重复写 config.json）。
     pub fn save_config(&self) -> anyhow::Result<()> {
-        self.config.lock_or_recover().save()
+        let cfg = self.config.lock_or_recover();
+        let json = serde_json::to_string(&*cfg)?;
+        let mut last = self.saved_json.lock_or_recover();
+        if *last == json {
+            return Ok(());
+        }
+        cfg.save()?;
+        *last = json;
+        Ok(())
     }
 
     /// 完成首次引导：标记已引导、持久化并跳到结果页。

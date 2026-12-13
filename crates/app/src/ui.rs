@@ -754,6 +754,19 @@ impl FeatherApp {
     }
 
     fn flush_pending_saves(&mut self) {
+        // 切页 / 关窗时把还没提交的输入落盘，并让改动热生效（与 update 里的提交路径一致）。
+        let (hotkey_was_dirty, worker_was_dirty) = (self.hotkey_dirty, self.idle_dirty);
+        self.flush_pending_saves_inner();
+        if worker_was_dirty {
+            self.ctrl.apply_worker_settings();
+        }
+        if hotkey_was_dirty {
+            let hotkey = self.ctrl.config.lock_or_recover().hotkey.clone();
+            self.ctrl.apply_hotkey(&hotkey);
+        }
+    }
+
+    fn flush_pending_saves_inner(&mut self) {
         if self.hotkey_dirty || self.idle_dirty || self.update_url_dirty {
             if self.hotkey_dirty {
                 // 关窗/切页时输入框里可能还是写到一半的非法值：还原，不落盘
@@ -1191,7 +1204,7 @@ impl FeatherApp {
                                 );
                                 ui.label(
                                     egui::RichText::new(
-                                        "格式如 Ctrl+Alt+A；被占用时回退 Ctrl+Alt+F9 / F9（重启生效）",
+                                        "格式如 Ctrl+Alt+A；修改后立即生效，被占用时保留原快捷键",
                                     )
                                     .size(11.8)
                                     .color(text_secondary(ui)),
@@ -1266,7 +1279,7 @@ impl FeatherApp {
                         ui,
                         &mut insert_cjk_spaces,
                         "中西文边界补空格（推荐）",
-                        "在中英文与数字混排边界自动插入空格，改善阅读排版（重启生效）",
+                        "在中英文与数字混排边界自动插入空格，改善阅读排版",
                     );
                     hairline(ui);
                     setting_toggle_row(
@@ -1383,7 +1396,7 @@ impl FeatherApp {
                                 );
                                 ui.label(
                                     egui::RichText::new(
-                                        "DirectML 需额外放置 dll，内存约 2–4 倍（详见 docs/benchmark.md，重启生效）",
+                                        "DirectML 需额外放置 dll，内存约 2–4 倍（详见 docs/benchmark.md）；切换后立即生效，下次识别用新设备重建引擎进程",
                                     )
                                     .size(11.8)
                                     .color(text_secondary(ui)),
@@ -1457,7 +1470,7 @@ impl FeatherApp {
 
                     ui.label(
                         egui::RichText::new(
-                            "空闲超时后识别引擎进程整体退出，内存全部归还；按下快捷键时会提前重新启动，重载时间与拖选区重叠（0 = 从不退出，重启生效）。",
+                            "空闲超时后识别引擎进程整体退出，内存全部归还；按下快捷键时会提前重新启动，重载时间与拖选区重叠（0 = 从不退出；修改后立即生效）。",
                         )
                         .size(11.8)
                         .color(text_secondary(ui)),
@@ -1661,20 +1674,25 @@ impl FeatherApp {
 
         let should_save = immediate_changed || commit_hotkey || commit_idle || commit_url;
         if should_save {
-            let needs_restart = commit_hotkey
-                || warmup != prev_warmup
-                || insert_cjk_spaces != prev_cjk
-                || provider != prev_provider
-                || commit_idle;
+            // 只有「启动时预热」仍是启动期读取的设置；其余都已热生效。
+            let needs_restart = warmup != prev_warmup;
             if let Err(err) = self.ctrl.save_config() {
                 *self.ctrl.status.lock_or_recover() = format!("保存配置失败：{err}");
             } else if needs_restart {
-                *self.ctrl.status.lock_or_recover() = "已保存（部分选项重启生效）".into();
+                *self.ctrl.status.lock_or_recover() = "已保存（预热设置重启后生效）".into();
             } else {
                 *self.ctrl.status.lock_or_recover() = "已保存".into();
             }
         }
 
+        // 识别相关设置热生效：空闲退出秒数、中西文补空格、推理设备（引擎在子进程里，无需重启）。
+        if commit_idle || insert_cjk_spaces != prev_cjk || provider != prev_provider {
+            self.ctrl.apply_worker_settings();
+        }
+        // 全局快捷键：注销旧键、注册新键；结果写进状态栏（放在“已保存”之后以免被覆盖）。
+        if commit_hotkey {
+            self.ctrl.apply_hotkey(&hotkey);
+        }
         if clipboard_ocr != prev_clip {
             clipboard_watch::sync(&self.ctrl);
         }
@@ -1718,8 +1736,15 @@ impl eframe::App for FeatherApp {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        // 窗口失焦时也能及时响应托盘菜单/快捷键
-        ctx.request_repaint_after(Duration::from_millis(250));
+        // 快捷键 / 选区 / 识别结果 / 更新状态由 tray_loop::wake() 主动 request_repaint，不再定时轮询。
+        // 托盘菜单与托盘双击事件由 tray-icon 的 channel 送达、没有唤醒回调，只能保留低频兜底
+        // （原 250 ms → 500 ms）；调试自检的自动关窗需要精确到点唤醒。
+        const TRAY_EVENT_POLL: Duration = Duration::from_millis(500);
+        let mut next = TRAY_EVENT_POLL;
+        if let Some(at) = self.auto_close_at {
+            next = next.min(at.saturating_duration_since(Instant::now()));
+        }
+        ctx.request_repaint_after(next);
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
