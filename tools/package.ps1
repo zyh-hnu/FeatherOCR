@@ -76,7 +76,18 @@ if (Test-Path $zip) { Remove-Item $zip -Force }
 # 用 .NET ZipFile 显式 UTF-8 条目名 + 最佳压缩：PowerShell 5.1 的 Compress-Archive 对非 ASCII 文件名
 # （使用说明.txt）可能写系统代码页而不置 UTF-8 标志，在其他系统解压会乱码
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-[System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip, [System.IO.Compression.CompressionLevel]::Optimal, $true, (New-Object System.Text.UTF8Encoding($false)))
+# 不用 CreateFromDirectory：PowerShell 5.1 下它会把条目名写成反斜杠，这里逐文件写入并统一正斜杠
+Add-Type -AssemblyName System.IO.Compression
+$zfs = [System.IO.File]::Open($zip, [System.IO.FileMode]::Create)
+# 不显式传编码：.NET Framework 对非 ASCII 条目名默认写 UTF-8 并置 bit 11；显式传 UTF8Encoding 反而不置该标志
+$zarc = New-Object System.IO.Compression.ZipArchive($zfs, [System.IO.Compression.ZipArchiveMode]::Create, $false)
+try {
+    $base = $dist.TrimEnd('\') + '\'
+    foreach ($zf in (Get-ChildItem $stage -Recurse -File)) {
+        $entryName = $zf.FullName.Substring($base.Length).Replace('\', '/')
+        [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zarc, $zf.FullName, $entryName, [System.IO.Compression.CompressionLevel]::Optimal)
+    }
+} finally { $zarc.Dispose(); $zfs.Dispose() }
 $za = [System.IO.Compression.ZipFile]::OpenRead($zip)
 try { $names = @($za.Entries | ForEach-Object { $_.FullName }) } finally { $za.Dispose() }
 if ($names -notcontains "$name/使用说明.txt") { throw "打包验证失败：zip 内缺少 $name/使用说明.txt（前几个条目：$(($names | Select-Object -First 5) -join ', ')）" }
