@@ -200,7 +200,19 @@ fn run() -> Result<i32> {
             }
         }
         show_now = false;
-        run_gui_session(&ctrl)?;
+        if let Err(err) = run_gui_session(&ctrl) {
+            // 命令行静默模式没有托盘可退，照旧把错误返回给调用方；
+            // 常驻模式（release 为 windows 子系统，没有控制台）下不能无声退出整个托盘应用：
+            // 记日志 + 弹原生错误框，然后回到托盘继续运行。
+            if silent {
+                return Err(err);
+            }
+            tracing::error!("界面启动失败：{err:#}");
+            show_error_box(&format!(
+                "无法打开 FeatherOCR 窗口：\n{err:#}\n\n程序仍在托盘运行，快捷键截图不受影响。\n\
+                 请检查显卡驱动是否支持 OpenGL（远程桌面 / 虚拟机环境常见）。"
+            ));
+        }
         // 窗口已关：修剪工作集，让 GL/驱动映射的页立刻归还系统
         trim_working_set();
         // GUI 阶段销毁后的常驻内存（验证 GL/驱动映射已归还）
@@ -260,6 +272,19 @@ fn run_gui_session(ctrl: &Shared) -> Result<()> {
     );
     tray_loop::set_gui_context(None);
     result.map_err(|err| anyhow::anyhow!("界面运行失败：{err}"))
+}
+
+/// 错误提示：弹原生消息框（release 构建没有控制台，否则用户只会看到窗口打不开）。
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn show_error_box(text: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::{HSTRING, w};
+    let text = HSTRING::from(text);
+    // SAFETY: 文本是本函数持有的 HSTRING（以 NUL 结尾，调用期间有效），标题为静态字符串，标准 Win32 用法。
+    unsafe {
+        let _ = MessageBoxW(None, &text, w!("FeatherOCR"), MB_OK | MB_ICONERROR);
+    }
 }
 
 /// 双开提示：弹原生消息框（避免用户以为程序没反应）。
