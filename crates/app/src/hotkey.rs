@@ -19,6 +19,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, TranslateMessage,
 };
 
+/// 快捷键文本能否被解析（空串视为无效）。设置页用它在输入时即时校验。
+pub fn is_valid(text: &str) -> bool {
+    !text.trim().is_empty() && text.parse::<HotKey>().is_ok()
+}
+
 /// 把 global-hotkey 的内部写法（`control+alt+KeyS`）转成用户习惯的显示形式（`Ctrl+Alt+S`）。
 pub fn pretty(text: &str) -> String {
     text.split('+')
@@ -107,7 +112,7 @@ pub fn spawn(configured: &str, tx: Sender<()>) -> Result<Option<String>> {
 
 #[cfg(test)]
 mod pretty_tests {
-    use super::pretty;
+    use super::{is_valid, pretty};
 
     #[test]
     fn pretty_converts_internal_names() {
@@ -120,5 +125,15 @@ mod pretty_tests {
         assert_eq!(pretty("Ctrl+Alt+F9"), "Ctrl+Alt+F9");
         assert_eq!(pretty("F9"), "F9");
         assert_eq!(pretty(""), "");
+    }
+
+    #[test]
+    fn is_valid_accepts_good_and_rejects_bad() {
+        assert!(is_valid("Ctrl+Alt+S"));
+        assert!(is_valid("F9"));
+        assert!(!is_valid(""));
+        assert!(!is_valid("   "));
+        assert!(!is_valid("Ctrl+Alt"));
+        assert!(!is_valid("Ctrl+Alt+NoSuchKey"));
     }
 }

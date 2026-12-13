@@ -731,12 +731,16 @@ pub struct FeatherApp {
     update_url_dirty: bool,
     /// 开机自启当前状态（会话开始时读注册表，切换时同步）。
     autostart: bool,
+    /// 最近一次有效的快捷键文本（输入非法时还原用，非法值绝不落盘）。
+    hotkey_saved: String,
 }
 
 impl FeatherApp {
     pub fn new(ctrl: Shared, auto_close_at: Option<Instant>) -> Self {
         crate::wheel::reset();
+        let hotkey_saved = ctrl.config.lock().unwrap().hotkey.clone();
         Self {
+            hotkey_saved,
             ctrl,
             auto_close_at,
             version_label: format!("v{}", featherocr_engine::VERSION),
@@ -750,6 +754,15 @@ impl FeatherApp {
 
     fn flush_pending_saves(&mut self) {
         if self.hotkey_dirty || self.idle_dirty || self.update_url_dirty {
+            if self.hotkey_dirty {
+                // 关窗/切页时输入框里可能还是写到一半的非法值：还原，不落盘
+                let mut c = self.ctrl.config.lock().unwrap();
+                if crate::hotkey::is_valid(&c.hotkey) {
+                    self.hotkey_saved = c.hotkey.clone();
+                } else {
+                    c.hotkey = self.hotkey_saved.clone();
+                }
+            }
             self.hotkey_dirty = false;
             self.idle_dirty = false;
             self.update_url_dirty = false;
@@ -1137,6 +1150,7 @@ impl FeatherApp {
                 ui.spacing_mut().item_spacing.y = 12.0;
 
                 // ---- 1. 全局快捷键 ----
+                let hotkey_invalid = !crate::hotkey::is_valid(&hotkey);
                 card_frame(ui).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 8.0;
@@ -1181,11 +1195,28 @@ impl FeatherApp {
                                     .desired_width(146.0)
                                     .align(egui::Align2::LEFT_CENTER),
                             );
+                            if hotkey_invalid {
+                                ui.painter().rect_stroke(
+                                    resp.rect,
+                                    egui::CornerRadius::same(6),
+                                    egui::Stroke::new(1.5, egui::Color32::from_rgb(216, 66, 56)),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
                             if resp.lost_focus() {
                                 hotkey_commit = true;
                             }
                         });
                     });
+                    if hotkey_invalid {
+                        ui.label(
+                            egui::RichText::new(
+                                "快捷键格式无效，离开输入框时将还原为上次有效值（示例：Ctrl+Alt+S、F9）",
+                            )
+                            .size(11.8)
+                            .color(egui::Color32::from_rgb(216, 66, 56)),
+                        );
+                    }
                 });
 
                 // ---- 2. 行为与识别 ----
@@ -1548,7 +1579,17 @@ impl FeatherApp {
             || provider != prev_provider
             || auto_check_update != prev_auto_check;
 
-        let commit_hotkey = hotkey_commit && (self.hotkey_dirty || hotkey != prev_hotkey);
+        let mut commit_hotkey = hotkey_commit && (self.hotkey_dirty || hotkey != prev_hotkey);
+        if commit_hotkey {
+            if crate::hotkey::is_valid(&hotkey) {
+                self.hotkey_saved = hotkey.clone();
+            } else {
+                hotkey = self.hotkey_saved.clone();
+                self.hotkey_dirty = false;
+                commit_hotkey = false;
+                *self.ctrl.status.lock().unwrap() = "快捷键格式无效，已还原".into();
+            }
+        }
         let commit_idle =
             (idle_commit || (!idle_interacting && self.idle_dirty)) && !idle_interacting;
         let commit_url =
