@@ -17,6 +17,7 @@ pub mod det;
 pub mod geom;
 pub mod imgproc;
 pub mod layout;
+pub mod paragraph;
 pub mod post;
 pub mod rec;
 pub mod session;
@@ -68,6 +69,14 @@ pub struct OcrResult {
     /// 所有文本按行拼接（每块一行）。
     pub text: String,
     pub timing: Timing,
+}
+
+impl OcrResult {
+    /// 段落合并后的文本：区分硬换行（段落边界）与软换行（排版折行），软换行处直接接成一行。
+    /// 只依赖已有的框与文本，不重跑模型；`insert_cjk_spaces` 与识别时的选项保持一致。
+    pub fn text_merged(&self, insert_cjk_spaces: bool) -> String {
+        paragraph::merge_paragraphs(&self.boxes, insert_cjk_spaces)
+    }
 }
 
 /// 识别选项。
@@ -201,6 +210,30 @@ impl Default for Scratch {
     }
 }
 
+/// 小图判定：像素数小于该值时在检测前四周留白（约 0.1 MP）。
+const SMALL_IMAGE_PIXELS: u64 = 100_000;
+/// 小图四周留白宽度（像素）。
+const SMALL_IMAGE_PAD: u32 = 24;
+/// 整图检出框数不超过该值时视为「用户专门框选了短词」，放宽噪声过滤。
+const RELAX_MAX_BOXES: usize = 2;
+/// 放宽后各置信度阈值的上限（数据集中真实文本置信度 ≥ 0.50）。
+const RELAX_MIN_CONF: f32 = 0.50;
+
+/// 该尺寸的图需要的留白宽度；0 = 不留白。
+fn small_image_pad(width: u32, height: u32) -> u32 {
+    let area = width as u64 * height as u64;
+    if area > 0 && area < SMALL_IMAGE_PIXELS { SMALL_IMAGE_PAD } else { 0 }
+}
+
+/// 把留白图坐标减回原图坐标。
+fn shift_quad(mut q: [geom::Point; 4], d: f32) -> [geom::Point; 4] {
+    for p in q.iter_mut() {
+        p.x -= d;
+        p.y -= d;
+    }
+    q
+}
+
 /// OCR 引擎。模型按需加载、可随时卸载。
 pub struct Engine {
     config: EngineConfig,
@@ -323,6 +356,10 @@ impl Engine {
         scratch: &mut Scratch,
     ) -> Result<OcrResult> {
         imgproc::bgra_to_rgb_into(width, height, stride, bgra, &mut scratch.rgb);
+        // 小图会在 recognize_inner 里整体留白后重新检测，预缩小的检测图用不上，直接跳过。
+        if small_image_pad(width, height) > 0 {
+            return self.recognize_inner(&scratch.rgb, None, width, height, opts);
+        }
         let (rw, rh) = det::det_input_size(width, height, opts.det.limit);
         imgproc::bgra_to_rgb_downscaled_into(
             width,
@@ -362,6 +399,18 @@ impl Engine {
             anyhow::bail!("模型加载后仍不可用");
         };
 
+        // 小图（< 0.1 MP）四周留白：用户手框的小区域常紧贴首尾字，DBNet 在图像边缘
+        // 感受野被截断、unclip 又被边界截住，容易漏首尾字符。det / cls / rec 都在留白图上
+        // 进行（unclip 外扩的框不会读到黑边），输出时再把坐标减回偏移。
+        let pad = small_image_pad(image.width, image.height);
+        let padded;
+        let (image, det_pre) = if pad > 0 {
+            padded = imgproc::pad_border(image, pad);
+            (&padded, None)
+        } else {
+            (image, det_pre)
+        };
+
         let (dets, det_t) = match det_pre {
             Some(det_img) => l.det.run_scaled(det_img, src_width, src_height, &opts.det, None)?,
             None => l.det.run(image, &opts.det)?,
@@ -373,18 +422,10 @@ impl Engine {
         if opts.use_cls
             && let Some(cls) = l.cls.as_mut()
         {
-            let crops: Vec<_> = rects
-                .iter()
-                .map(|r| {
-                    imgproc::crop_rotated(
-                        image,
-                        *r,
-                        r.width.ceil().clamp(1.0, 8192.0) as u32,
-                        r.height.ceil().clamp(1.0, 8192.0) as u32,
-                    )
-                })
-                .collect();
-            flip = cls.needs_flip(&crops)?;
+            // 分类批大小与 rec 共用像素预算：不再先生成整套全分辨率 crops，也不再整批铺张量。
+            let cls_plane = (cls::CLS_WIDTH * cls::CLS_HEIGHT) as usize;
+            let cls_rows = (opts.rec.pixel_budget / cls_plane).clamp(1, opts.rec.batch_size.max(1));
+            flip = cls.needs_flip(image, &rects, cls_rows)?;
         }
         let t3 = Instant::now();
 
@@ -397,6 +438,9 @@ impl Engine {
         let mut out_n = 0usize;
         // 上一个保留的框：与当前框视觉上同一行时拼成一行，而不是分行。
         let mut prev_rect: Option<geom::RotatedRect> = None;
+        // 整图只检出 ≤ 2 个框 = 用户很可能专门框选了短词 / 单个数字 / 图标旁按钮：
+        // 把三道置信度闸门的阈值压到 RELAX_MIN_CONF 以内；多框场景保持原阈值继续拦截图标噪声。
+        let relax = |v: f32| if order.len() <= RELAX_MAX_BOXES { v.min(RELAX_MIN_CONF) } else { v };
         for &i in &order {
             let line = &lines[i];
             // 噪声框过滤（探针实测，见 docs/benchmark.md 弱点 1）：
@@ -408,14 +452,14 @@ impl Engine {
             // 单字符低的置信度：图标噪声（真单字符徽标置信度 ≥ 0.96）。
             if opts.single_char_min_conf > 0.0
                 && line.text.chars().count() == 1
-                && line.confidence < opts.single_char_min_conf
+                && line.confidence < relax(opts.single_char_min_conf)
             {
                 continue;
             }
             // 多字符低置信度：图标+文本粘连或噪声合并框（数据集中真实多字符文本 ≥ 0.50）。
             if opts.multi_char_min_conf > 0.0
                 && line.text.chars().count() > 1
-                && line.confidence < opts.multi_char_min_conf
+                && line.confidence < relax(opts.multi_char_min_conf)
             {
                 continue;
             }
@@ -423,7 +467,7 @@ impl Engine {
             if opts.icon_min_conf > 0.0 && line.text.chars().count() <= 2 {
                 let (rw, rh) = (rects[i].width, rects[i].height);
                 let aspect = rw.max(rh) / rw.min(rh).max(1.0);
-                if aspect < opts.icon_max_aspect && line.confidence < opts.icon_min_conf {
+                if aspect < opts.icon_max_aspect && line.confidence < relax(opts.icon_min_conf) {
                     continue;
                 }
             }
@@ -433,7 +477,7 @@ impl Engine {
                 line.text.clone()
             };
             boxes.push(TextBox {
-                quad: geom::rect_corners(rects[i]),
+                quad: shift_quad(geom::rect_corners(rects[i]), pad as f32),
                 text: line_text.clone(),
                 confidence: line.confidence,
             });
@@ -492,6 +536,28 @@ mod tests {
             "错误信息应说明原因：{err}"
         );
         assert!(!e.is_loaded());
+    }
+
+    #[test]
+    fn small_image_pad_only_for_small_nonempty_images() {
+        assert_eq!(small_image_pad(200, 100), SMALL_IMAGE_PAD, "0.02 MP 是小图");
+        assert_eq!(small_image_pad(1920, 1080), 0, "整屏不留白");
+        assert_eq!(small_image_pad(0, 0), 0, "空图不留白");
+        assert_eq!(small_image_pad(316, 316), SMALL_IMAGE_PAD, "< 100000 像素");
+        assert_eq!(small_image_pad(317, 317), 0, "≥ 100000 像素");
+    }
+
+    #[test]
+    fn shift_quad_subtracts_offset() {
+        let q = [
+            geom::Point::new(30.0, 40.0),
+            geom::Point::new(50.0, 40.0),
+            geom::Point::new(50.0, 60.0),
+            geom::Point::new(30.0, 60.0),
+        ];
+        let s = shift_quad(q, 24.0);
+        assert_eq!((s[0].x, s[0].y), (6.0, 16.0));
+        assert_eq!((s[2].x, s[2].y), (26.0, 36.0));
     }
 
     #[test]

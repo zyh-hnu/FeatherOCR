@@ -3,9 +3,10 @@
 //! 截图里的文字基本都是正的，默认关闭；开启后每行多一次很小的推理。
 
 use anyhow::Result;
-use ort::{session::Session, value::Tensor};
+use ort::{session::Session, value::TensorRef};
 
-use crate::imgproc::{self, RgbImage};
+use crate::geom::RotatedRect;
+use crate::imgproc::{self, AxisScratch, RgbImage};
 
 /// 分类输入高度（PP-LCNet_x0_25_textline_ori 模型要求 80×160；
 /// 真实截图 143 行 × 正/反两个方向实测：等比补零 / 直接拉伸 / ImageNet 归一化三种预处理均 100% 判对）。
@@ -16,6 +17,12 @@ pub const CLS_WIDTH: u32 = 160;
 /// 文本行方向分类器。
 pub struct Classifier {
     session: Session,
+    /// 缩放后的单个文本行（复用）。
+    item: RgbImage,
+    /// 单遍重采样的行 / 列坐标表（复用）。
+    axes: AxisScratch,
+    /// 批输入张量缓冲（复用，不再每批分配）。
+    input: Vec<f32>,
 }
 
 impl std::fmt::Debug for Classifier {
@@ -32,11 +39,18 @@ pub fn cls_target_width(width: u32, height: u32) -> u32 {
 
 /// 把一张（已缩放到高 48 的）图转成单样本 CHW 张量：归一化 (v/255 - 0.5)/0.5，水平居中补零到 192。
 pub fn cls_input(item: &RgbImage) -> Vec<f32> {
+    let mut out = vec![0f32; (CLS_WIDTH * CLS_HEIGHT) as usize * 3];
+    cls_input_into(item, &mut out);
+    out
+}
+
+/// 同 [`cls_input`]，写入调用方提供的切片（长度须为 `3×CLS_WIDTH×CLS_HEIGHT` 且已清零——补零列靠它）。
+pub fn cls_input_into(item: &RgbImage, out: &mut [f32]) {
     assert_eq!(item.height, CLS_HEIGHT, "分类输入高度必须为 {CLS_HEIGHT}");
     let tw = item.width.min(CLS_WIDTH) as usize;
     let x0 = (CLS_WIDTH as usize - tw) / 2;
     let plane = (CLS_WIDTH * CLS_HEIGHT) as usize;
-    let mut out = vec![0f32; plane * 3];
+    assert_eq!(out.len(), plane * 3, "分类输入缓冲长度必须为 3×{CLS_WIDTH}×{CLS_HEIGHT}");
     let norm = |v: u8| (v as f32 / 255.0 - 0.5) / 0.5;
     for y in 0..item.height as usize {
         for x in 0..tw {
@@ -47,31 +61,71 @@ pub fn cls_input(item: &RgbImage) -> Vec<f32> {
             out[2 * plane + o] = norm(item.data[i + 2]);
         }
     }
-    out
 }
 
 impl Classifier {
     pub fn new(session: Session) -> Self {
-        Self { session }
+        Self {
+            session,
+            item: RgbImage { width: 0, height: 0, data: Vec::new() },
+            axes: AxisScratch::default(),
+            input: Vec::new(),
+        }
     }
 
-    /// 对一批文本行裁剪图判断是否需要旋转 180°。
-    pub fn needs_flip(&mut self, crops: &[RgbImage]) -> Result<Vec<bool>> {
-        if crops.is_empty() {
-            return Ok(Vec::new());
+    /// 对原图中的每个文本框判断是否需要旋转 180°。
+    pub fn needs_flip(
+        &mut self,
+        image: &RgbImage,
+        rects: &[RotatedRect],
+        batch_rows: usize,
+    ) -> Result<Vec<bool>> {
+        anyhow::ensure!(rects.is_empty() || !image.is_empty(), "分类输入图像为空");
+        let mut flips = Vec::with_capacity(rects.len());
+        // 按 `batch_rows` 分批：张量缓冲复用，峰值内存只与批大小有关，与框数无关。
+        for chunk in rects.chunks(batch_rows.max(1)) {
+            self.flip_batch(image, chunk, &mut flips)?;
         }
-        let n = crops.len();
+        Ok(flips)
+    }
+
+    /// 一个批次：直接从原图单遍采样出高 80 的文本行（不再先生成整套全分辨率裁剪图），
+    /// 组成张量推理，结果追加到 `out`。
+    fn flip_batch(
+        &mut self,
+        image: &RgbImage,
+        rects: &[RotatedRect],
+        out: &mut Vec<bool>,
+    ) -> Result<()> {
+        if rects.is_empty() {
+            return Ok(());
+        }
+        let n = rects.len();
         let plane = (CLS_WIDTH * CLS_HEIGHT) as usize;
-        let mut data = vec![0f32; plane * 3 * n];
-        for (k, crop) in crops.iter().enumerate() {
-            anyhow::ensure!(!crop.is_empty(), "分类输入图像为空");
-            let tw = cls_target_width(crop.width, crop.height);
-            let resized = imgproc::resize_bilinear(crop, tw, CLS_HEIGHT);
-            data[k * plane * 3..(k + 1) * plane * 3].copy_from_slice(&cls_input(&resized));
+        let data = &mut self.input;
+        // 补零列必须为 0：clear + resize 把复用缓冲整体重置
+        data.clear();
+        data.resize(plane * 3 * n, 0.0);
+        for (k, rect) in rects.iter().enumerate() {
+            let (w, h) = (
+                rect.width.ceil().clamp(1.0, 8192.0) as u32,
+                rect.height.ceil().clamp(1.0, 8192.0) as u32,
+            );
+            let tw = cls_target_width(w, h);
+            imgproc::crop_rotated_resized_into(
+                image,
+                *rect,
+                tw,
+                CLS_HEIGHT,
+                false,
+                &mut self.item,
+                &mut self.axes,
+            );
+            cls_input_into(&self.item, &mut data[k * plane * 3..(k + 1) * plane * 3]);
         }
-        let input = Tensor::from_array((
+        let input = TensorRef::from_array_view((
             [n, 3, CLS_HEIGHT as usize, CLS_WIDTH as usize],
-            data.into_boxed_slice(),
+            self.input.as_slice(),
         ))?;
         let outputs = self.session.run(ort::inputs![input])?;
         let (shape, probs) = outputs[0].try_extract_tensor::<f32>()?;
@@ -80,7 +134,8 @@ impl Classifier {
             "分类输出应为 [{n},2]，实际形状 {shape:?}（{} 个元素）",
             probs.len()
         );
-        Ok((0..n).map(|k| probs[k * 2 + 1] > probs[k * 2]).collect())
+        out.extend((0..n).map(|k| probs[k * 2 + 1] > probs[k * 2]));
+        Ok(())
     }
 }
 

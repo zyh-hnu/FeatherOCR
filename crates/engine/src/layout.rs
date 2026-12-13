@@ -85,8 +85,13 @@ pub fn reading_order(boxes: &[RotatedRect]) -> Vec<usize> {
 /// 只合并「检测器把一整行从中间误切开」的情形：并排的独立控件（菜单项「应用 / 编辑」
 /// 间距约 0.36h、状态栏分段约 1h）、上下堆叠的行（任务栏时间/日期）、多栏都不会被并。
 pub fn same_line(a: RotatedRect, b: RotatedRect) -> bool {
-    let (ax0, ax1, ay0, ay1) = aabb(a);
-    let (bx0, _, by0, by1) = aabb(b);
+    same_line_bounds(aabb(a), aabb(b))
+}
+
+/// 同 [`same_line`]，直接接受轴对齐包围盒 `(x0, x1, y0, y1)`（供段落合并复用同一套判定）。
+pub fn same_line_bounds(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
+    let (ax0, ax1, ay0, ay1) = a;
+    let (bx0, _, by0, by1) = b;
     let (ha, hb) = (ay1 - ay0, by1 - by0);
     let (h_min, h_max) = (ha.min(hb), ha.max(hb));
     if h_min <= 0.0 || h_max > 2.0 * h_min {

@@ -28,6 +28,171 @@ impl RgbImage {
     }
 }
 
+/// 单遍重采样的一维采样表项：源图中相邻两个采样位置与插值权重。
+/// `i0 == u32::MAX` 表示落在源图外（输出黑色，与 `sample_bilinear` 的边界语义一致）。
+#[derive(Clone, Copy, Debug)]
+struct Tap {
+    i0: u32,
+    i1: u32,
+    f: f32,
+}
+
+const TAP_OUTSIDE: Tap = Tap { i0: u32::MAX, i1: 0, f: 0.0 };
+
+/// 源图坐标 `pos`（像素中心在 +0.5 处）→ 一维采样表项。`len` 必须 ≥ 1。
+fn tap(pos: f32, len: usize) -> Tap {
+    let p = pos - 0.5;
+    if p.is_nan() || p < -1e-4 || p > len as f32 - 1.0 + 1e-4 {
+        return TAP_OUTSIDE;
+    }
+    let i0 = (p.max(0.0) as usize).min(len - 1);
+    let i1 = (i0 + 1).min(len - 1);
+    Tap { i0: i0 as u32, i1: i1 as u32, f: (p - i0 as f32).clamp(0.0, 1.0) }
+}
+
+/// [`crop_rotated_resized_into`] 的复用缓冲（水平直切快路径的行 / 列采样表，容量只增不减）。
+#[derive(Debug, Default)]
+pub struct AxisScratch {
+    xs: Vec<Tap>,
+    ys: Vec<Tap>,
+}
+
+/// 单次重采样裁剪：把 `rect` 区域直接采样成 `out_width × out_height`，可选同时旋转 180°。
+///
+/// 等价于 `crop_rotated` → `rotate180` → `resize_bilinear` 三步合一，但整条链路只做**一次**
+/// 双线性插值（屏幕小字不再被连续两次插值抹糊），也省掉中间裁剪缓冲与一次全框遍历。
+/// 输出像素 (u, v) 对应矩形局部坐标 `((u+0.5) - W/2) * (rect.width / W)`、
+/// `((v+0.5) - H/2) * (rect.height / H)`；落在源图外为黑色。任何矩形都不会 panic。
+///
+/// `rect` 近似水平（角度 ≈ 0，桌面文本绝大多数如此）时走快路径：行 / 列的源坐标与权重
+/// 各只算一次，内层循环没有三角函数与逐像素边界判断，也没有每次调用的 Vec 分配。
+pub fn crop_rotated_resized_into(
+    src: &RgbImage,
+    rect: RotatedRect,
+    out_width: u32,
+    out_height: u32,
+    flip180: bool,
+    out: &mut RgbImage,
+    axes: &mut AxisScratch,
+) {
+    assert!(out_width >= 1 && out_height >= 1, "输出尺寸必须 ≥ 1");
+    let (ow, oh) = (out_width as usize, out_height as usize);
+    out.width = out_width;
+    out.height = out_height;
+    out.data.clear();
+    out.data.resize(ow * oh * 3, 0u8);
+    if src.is_empty()
+        || !rect.center.x.is_finite()
+        || !rect.center.y.is_finite()
+        || !rect.angle.is_finite()
+    {
+        return;
+    }
+    let (sx, sy) = (rect.width / ow as f32, rect.height / oh as f32);
+    // 旋转 180° 等价于输出下标整体取反。
+    let local_x = |u: usize| {
+        let u = if flip180 { ow - 1 - u } else { u };
+        (u as f32 + 0.5 - ow as f32 / 2.0) * sx
+    };
+    let local_y = |v: usize| {
+        let v = if flip180 { oh - 1 - v } else { v };
+        (v as f32 + 0.5 - oh as f32 / 2.0) * sy
+    };
+    let (c, s) = (rect.angle.cos(), rect.angle.sin());
+
+    if c > 0.0 && s.abs() * rect.width.max(rect.height) < 0.05 {
+        // 水平直切：整个框内的倾斜累计误差 < 0.05 px，忽略旋转。
+        let (sw, sh) = (src.width as usize, src.height as usize);
+        axes.xs.clear();
+        axes.xs.extend((0..ow).map(|u| tap(rect.center.x + local_x(u) * c, sw)));
+        axes.ys.clear();
+        axes.ys.extend((0..oh).map(|v| tap(rect.center.y + local_y(v) * c, sh)));
+        for (v, ty) in axes.ys.iter().enumerate() {
+            if ty.i0 == u32::MAX {
+                continue; // 整行在源图外：保持黑色
+            }
+            let (ra, rb) = (ty.i0 as usize * sw * 3, ty.i1 as usize * sw * 3);
+            let row = &mut out.data[v * ow * 3..(v + 1) * ow * 3];
+            for (u, tx) in axes.xs.iter().enumerate() {
+                if tx.i0 == u32::MAX {
+                    continue;
+                }
+                let (ca, cb) = (tx.i0 as usize * 3, tx.i1 as usize * 3);
+                for ch in 0..3 {
+                    let top = src.data[ra + ca + ch] as f32 * (1.0 - tx.f)
+                        + src.data[ra + cb + ch] as f32 * tx.f;
+                    let bot = src.data[rb + ca + ch] as f32 * (1.0 - tx.f)
+                        + src.data[rb + cb + ch] as f32 * tx.f;
+                    row[u * 3 + ch] =
+                        (top * (1.0 - ty.f) + bot * ty.f + 0.5).clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    } else {
+        let mut px = [0u8; 3];
+        for v in 0..oh {
+            let ly = local_y(v);
+            for u in 0..ow {
+                let lx = local_x(u);
+                let x = rect.center.x + lx * c - ly * s;
+                let y = rect.center.y + lx * s + ly * c;
+                sample_bilinear(src, x, y, &mut px);
+                let o = (v * ow + u) * 3;
+                out.data[o..o + 3].copy_from_slice(&px);
+            }
+        }
+    }
+}
+
+/// 四周各扩 `pad` 像素（原图放在 `(pad, pad)`），返回新图。
+///
+/// 留白色取原图最外圈像素的逐通道**中位数**：对浅色 / 深色背景都接近背景色，
+/// 不会像复制边缘像素那样把贴边笔画拉成横 / 竖条纹而被检测器当成文本。
+pub fn pad_border(src: &RgbImage, pad: u32) -> RgbImage {
+    if src.is_empty() || pad == 0 {
+        return src.clone();
+    }
+    let (sw, sh, p) = (src.width as usize, src.height as usize, pad as usize);
+    let fill = border_median(src);
+    let (dw, dh) = (sw + 2 * p, sh + 2 * p);
+    let mut data: Vec<u8> = fill.iter().copied().cycle().take(dw * dh * 3).collect();
+    for y in 0..sh {
+        let d = ((y + p) * dw + p) * 3;
+        data[d..d + sw * 3].copy_from_slice(&src.data[y * sw * 3..(y + 1) * sw * 3]);
+    }
+    RgbImage { width: dw as u32, height: dh as u32, data }
+}
+
+/// 最外一圈像素的逐通道中位数。`src` 必须非空。
+fn border_median(src: &RgbImage) -> [u8; 3] {
+    let (w, h) = (src.width as usize, src.height as usize);
+    let mut ring: [Vec<u8>; 3] = Default::default();
+    let mut push = |x: usize, y: usize| {
+        let i = (y * w + x) * 3;
+        for (c, r) in ring.iter_mut().enumerate() {
+            r.push(src.data[i + c]);
+        }
+    };
+    for x in 0..w {
+        push(x, 0);
+        if h > 1 {
+            push(x, h - 1);
+        }
+    }
+    for y in 1..h.saturating_sub(1) {
+        push(0, y);
+        if w > 1 {
+            push(w - 1, y);
+        }
+    }
+    let mut out = [0u8; 3];
+    for (o, r) in out.iter_mut().zip(ring.iter_mut()) {
+        let mid = r.len() / 2;
+        *o = *r.select_nth_unstable(mid).1;
+    }
+    out
+}
+
 fn sample_bilinear(src: &RgbImage, x: f32, y: f32, out: &mut [u8; 3]) {
     let (sw, sh) = (src.width as usize, src.height as usize);
     let (px, py) = (x - 0.5, y - 0.5);

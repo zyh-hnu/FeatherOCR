@@ -98,8 +98,8 @@ pub struct Recognizer {
 
 /// 识别流水线热路径缓冲：容量按历史最大值增长，避免每次识别反复 malloc。
 struct RecScratch {
-    /// 裁剪输出缓冲（复用）。
-    crop: RgbImage,
+    /// 单遍重采样的行 / 列坐标表（复用）。
+    axes: imgproc::AxisScratch,
     /// 缩放后的文本行（容量随调用增长后保持）。
     resized: Vec<RgbImage>,
     /// 批输入张量的复用缓冲（`TensorRef` 借用它，不再每批分配）。
@@ -120,7 +120,7 @@ impl Recognizer {
             session,
             decoder,
             scratch: RecScratch {
-                crop: RgbImage { width: 0, height: 0, data: Vec::new() },
+                axes: imgproc::AxisScratch::default(),
                 resized: Vec::new(),
                 input: Vec::new(),
             },
@@ -158,7 +158,7 @@ impl Recognizer {
 
         // 1. 裁剪 + 缩放，按宽度分桶（复用 scratch 缓冲，避免逐行 malloc）
         let mut buckets: Vec<(u32, Vec<usize>)> = Vec::new(); // (桶宽, 行下标)
-        // 只在行数不足时扩充，保留已有元素的 data 容量；resize_bilinear_into 会完整覆盖目标缓冲，无需清空。
+        // 只在行数不足时扩充，保留已有元素的 data 容量；crop_rotated_resized_into 会完整覆盖目标缓冲，无需清空。
         if self.scratch.resized.len() < rects.len() {
             self.scratch.resized.resize_with(rects.len(), || RgbImage {
                 width: 0,
@@ -169,16 +169,17 @@ impl Recognizer {
         for (i, rect) in rects.iter().enumerate() {
             let w = rect.width.ceil().clamp(1.0, 8192.0) as u32;
             let h = rect.height.ceil().clamp(1.0, 8192.0) as u32;
-            imgproc::crop_rotated_into(image, *rect, w, h, &mut self.scratch.crop);
-            if flip.get(i).copied().unwrap_or(false) {
-                imgproc::rotate180_in_place(&mut self.scratch.crop);
-            }
             let tw = rec_target_width(w, h, opts.max_width);
-            imgproc::resize_bilinear_into(
-                &self.scratch.crop,
+            // 旋转 + 180° 翻转 + 缩放到高 48 合并为一次双线性采样：
+            // 小字不再被连续两次插值抹糊，水平框走直切快路径，也不再需要中间裁剪缓冲。
+            imgproc::crop_rotated_resized_into(
+                image,
+                *rect,
                 tw,
                 REC_HEIGHT,
+                flip.get(i).copied().unwrap_or(false),
                 &mut self.scratch.resized[i],
+                &mut self.scratch.axes,
             );
             let bw = bucket_width(tw, opts.width_bucket);
             match buckets.iter_mut().find(|(w, _)| *w == bw) {
