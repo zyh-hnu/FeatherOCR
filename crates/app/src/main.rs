@@ -18,6 +18,7 @@ mod autostart;
 mod clipboard_watch;
 mod config;
 mod console;
+mod engine_proc;
 mod fonts;
 mod frame_stats;
 mod hotkey;
@@ -47,6 +48,13 @@ use crate::config::Config;
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 fn main() {
+    // 引擎子进程模式：必须最先分流，不碰日志 / DPI / 单实例 / 配置（见 engine_proc）。
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if args.iter().any(|a| a == engine_proc::FLAG) {
+            std::process::exit(engine_proc::serve(&args));
+        }
+    }
     let _ = *START;
     // 命令行模式需要往终端输出；GUI/托盘模式不碰控制台
     if std::env::args().any(|a| matches!(a.as_str(), "--ocr" | "--silent" | "--bench")) {

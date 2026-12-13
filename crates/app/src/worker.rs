@@ -6,9 +6,12 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use featherocr_capture::Frame;
-use featherocr_engine::{Engine, EngineConfig, ModelFiles, OcrResult, Provider, RecognizeOptions};
+use featherocr_engine::{
+    Engine, EngineConfig, ModelFiles, OcrResult, Provider, RecognizeOptions, Scratch,
+};
 
 use crate::config::Config;
+use crate::engine_proc::Remote;
 
 /// 界面线程 → 工作线程。
 pub struct WorkItem {
@@ -166,23 +169,173 @@ fn build_config(config: &Config) -> anyhow::Result<EngineConfig> {
     Ok(engine)
 }
 
-/// 启动工作线程，返回发送识别任务的通道。
-/// `warmup`：启动时后台预热模型（加载后立即卸载，模型页留在系统文件缓存，
-/// 首次真实截图的重载成本从约 370 ms 降到约 100 ms）。
-pub fn spawn(
-    config: &Config,
-    warmup: bool,
-    tx: Sender<WorkerEvent>,
-) -> anyhow::Result<Sender<WorkItem>> {
+pub fn spawn(config: &Config, warmup: bool, tx: Sender<WorkerEvent>) -> anyhow::Result<WorkTx> {
     let engine_config = build_config(config)?;
     let idle = config.idle_unload_secs;
     let insert_cjk_spaces = config.insert_cjk_spaces;
-    let (task_tx, task_rx): (Sender<WorkItem>, Receiver<WorkItem>) = std::sync::mpsc::channel();
+    let (task_tx, task_rx) = std::sync::mpsc::channel::<WorkMsg>();
 
     std::thread::Builder::new()
         .name("featherocr-engine".into())
         .spawn(move || run(engine_config, idle, insert_cjk_spaces, warmup, task_rx, tx))?;
-    Ok(task_tx)
+    Ok(WorkTx(task_tx))
+}
+
+/// 界面线程 → 工作线程的消息。
+pub enum WorkMsg {
+    /// 识别一帧。
+    Item(WorkItem),
+    /// 预热：让引擎子进程提前启动并加载模型（用户按下快捷键、还在拖选区时发出，
+    /// 把模型加载时间藏在交互里）。
+    Prewarm,
+}
+
+/// 工作线程的发送端（可克隆）。
+#[derive(Clone)]
+pub struct WorkTx(Sender<WorkMsg>);
+
+impl WorkTx {
+    pub fn send(&self, item: WorkItem) -> Result<(), std::sync::mpsc::SendError<WorkMsg>> {
+        self.0.send(WorkMsg::Item(item))
+    }
+
+    /// 通知工作线程提前准备引擎（失败无影响：识别时会再按需启动）。
+    pub fn prewarm(&self) {
+        let _ = self.0.send(WorkMsg::Prewarm);
+    }
+}
+
+/// 识别后端：默认把引擎放进子进程（空闲退出即归还全部内存，见 `engine_proc`）；
+/// 子进程起不来、或设置了 `FEATHEROCR_ENGINE_INPROC` 时回退为进程内引擎。
+struct Backend {
+    cfg: EngineConfig,
+    child: Option<Remote>,
+    local: Option<Engine>,
+    use_local: bool,
+    /// 进程内模式的整图缓冲（子进程模式下缓冲在子进程里）。
+    scratch: Scratch,
+}
+
+impl Backend {
+    fn new(cfg: EngineConfig) -> Self {
+        let use_local = std::env::var_os("FEATHEROCR_ENGINE_INPROC").is_some();
+        Self { cfg, child: None, local: None, use_local, scratch: Scratch::default() }
+    }
+
+    /// 引擎当前是否占用内存（子进程在运行 / 进程内模型已加载）。
+    fn is_loaded(&self) -> bool {
+        if self.use_local {
+            self.local.as_ref().is_some_and(Engine::is_loaded)
+        } else {
+            self.child.is_some()
+        }
+    }
+
+    /// 保证子进程在运行。`Some(true)` = 刚新建；`Some(false)` = 已有；
+    /// `None` = 子进程不可用（已切到进程内模式）。
+    fn ensure_child(&mut self) -> Option<bool> {
+        if self.use_local {
+            return None;
+        }
+        if self.child.is_some() {
+            return Some(false);
+        }
+        match Remote::spawn(&self.cfg) {
+            Ok(r) => {
+                self.child = Some(r);
+                Some(true)
+            }
+            Err(e) => {
+                tracing::warn!("启动识别子进程失败，改在本进程内识别：{e}");
+                self.use_local = true;
+                None
+            }
+        }
+    }
+
+    /// 提前准备引擎（不等待完成）。
+    fn prewarm(&mut self) {
+        match self.ensure_child() {
+            Some(true) => {
+                if let Some(c) = self.child.as_mut()
+                    && c.prewarm().is_err()
+                {
+                    self.child = None;
+                }
+            }
+            Some(false) => {}
+            None => {
+                let eng = self.local.get_or_insert_with(|| Engine::new(self.cfg.clone()));
+                if let Err(e) = eng.load(false) {
+                    tracing::warn!("预加载模型失败：{e}");
+                }
+            }
+        }
+    }
+
+    /// 启动预热：加载后立即退出/卸载。让 ORT dll 与模型页落进系统文件缓存，
+    /// 首次真实截图的重载成本从约 370 ms 降到约 100 ms。
+    fn warmup(&mut self) {
+        match self.ensure_child() {
+            Some(_) => {
+                if let Some(c) = self.child.as_mut() {
+                    let _ = c.prewarm().and_then(|()| c.sync());
+                }
+                self.child = None;
+                tracing::debug!("预热完成（子进程已退出），模型页留在文件缓存");
+            }
+            None => {
+                let eng = self.local.get_or_insert_with(|| Engine::new(self.cfg.clone()));
+                match eng.load(false) {
+                    Ok(()) => {
+                        eng.unload();
+                        tracing::debug!("预热完成（已卸载），模型页留在文件缓存");
+                    }
+                    Err(e) => tracing::warn!("预热失败（首次识别时再加载）：{e}"),
+                }
+            }
+        }
+    }
+
+    fn recognize(&mut self, frame: &Frame, insert_cjk_spaces: bool) -> anyhow::Result<OcrResult> {
+        // 通信失败（子进程崩溃）时重启一次再试
+        for _ in 0..2 {
+            if self.ensure_child().is_none() {
+                break;
+            }
+            let Some(c) = self.child.as_mut() else {
+                break;
+            };
+            match c.recognize(frame, insert_cjk_spaces) {
+                Ok(r) => return r.map_err(|m| anyhow::anyhow!(m)),
+                Err(e) => {
+                    tracing::warn!("识别子进程通信失败，重启后重试：{e}");
+                    self.child = None;
+                }
+            }
+        }
+        if !self.use_local {
+            anyhow::bail!("识别子进程异常退出");
+        }
+        let opts = RecognizeOptions { insert_cjk_spaces, ..RecognizeOptions::default() };
+        let eng = self.local.get_or_insert_with(|| Engine::new(self.cfg.clone()));
+        eng.recognize_bgra_with(
+            frame.width,
+            frame.height,
+            frame.stride,
+            &frame.bgra,
+            &opts,
+            &mut self.scratch,
+        )
+    }
+
+    /// 释放引擎：子进程退出（内存整体归还）/ 进程内卸载模型。
+    fn unload(&mut self) {
+        self.child = None;
+        if let Some(e) = self.local.as_mut() {
+            e.unload();
+        }
+    }
 }
 
 fn run(
@@ -190,31 +343,19 @@ fn run(
     idle_secs: u64,
     insert_cjk_spaces: bool,
     warmup: bool,
-    rx: Receiver<WorkItem>,
+    rx: Receiver<WorkMsg>,
     tx: Sender<WorkerEvent>,
 ) {
-    let mut engine = Engine::new(engine_config);
+    let mut backend = Backend::new(engine_config);
     if warmup {
-        // 预热：加载后立即卸载。这一过程让 ORT 运行时、dll 与模型页
-        // 全部落进系统文件缓存；物理内存立即回落（unload），但首次真实
-        // 截图的模型重载会显著变快。
-        match engine.load(false) {
-            Ok(()) => {
-                engine.unload();
-                tracing::debug!("预热完成（已卸载），模型页留在文件缓存");
-                // 预热触碰过的页不会自动离开工作集：请求托盘阶段修剪
-                crate::tray_loop::request_trim();
-            }
-            Err(e) => tracing::warn!("预热失败（首次识别时再加载）：{e}"),
-        }
+        backend.warmup();
+        crate::tray_loop::request_trim();
     }
-    // 跨识别复用的整图缓冲（容量按历史最大值增长，减少峰值期反复 malloc）。
-    let mut scratch = featherocr_engine::Scratch::default();
     let mut last_work: Option<Instant> = None;
     loop {
-        // 仅在「模型已加载且有最近工作」时才需要定时器（等空闲卸载）；
+        // 仅在「引擎已占用内存且有最近工作」时才需要定时器（等空闲退出）；
         // 其余情况（未加载 / 不卸载 / 刚卸载）直接阻塞接收，线程零唤醒。
-        let idle_wait = if idle_secs > 0 && engine.is_loaded() {
+        let idle_wait = if idle_secs > 0 && backend.is_loaded() {
             last_work.map(|t| {
                 (t + Duration::from_secs(idle_secs)).saturating_duration_since(Instant::now())
             })
@@ -226,7 +367,11 @@ fn run(
             None => rx.recv().map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
         };
         match received {
-            Ok(item) => {
+            Ok(WorkMsg::Prewarm) => {
+                backend.prewarm();
+                last_work = Some(Instant::now());
+            }
+            Ok(WorkMsg::Item(item)) => {
                 last_work = Some(Instant::now());
                 let meta = RecognizedMeta {
                     w: item.frame.width,
@@ -234,15 +379,7 @@ fn run(
                     capture_ms: item.capture_ms,
                     trigger: item.trigger,
                 };
-                let opts = RecognizeOptions { insert_cjk_spaces, ..RecognizeOptions::default() };
-                let result = engine.recognize_bgra_with(
-                    item.frame.width,
-                    item.frame.height,
-                    item.frame.stride,
-                    &item.frame.bgra,
-                    &opts,
-                    &mut scratch,
-                );
+                let result = backend.recognize(&item.frame, insert_cjk_spaces);
                 let end_to_end_ms = item.hotkey_at.elapsed().as_secs_f32() * 1000.0;
                 if tx.send(WorkerEvent::Recognized { result, end_to_end_ms, meta }).is_err() {
                     break;
@@ -251,12 +388,12 @@ fn run(
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if idle_secs > 0
-                    && engine.is_loaded()
+                    && backend.is_loaded()
                     && last_work.is_some_and(|t| t.elapsed() >= Duration::from_secs(idle_secs))
                 {
-                    engine.unload();
+                    backend.unload();
                     let _ = tx.send(WorkerEvent::Unloaded);
-                    // 卸载后修剪工作集（内部会唤醒消息泵处理 Unloaded 事件）
+                    // 退出后修剪工作集（内部会唤醒消息泵处理 Unloaded 事件）
                     crate::tray_loop::request_trim();
                     last_work = None;
                 }

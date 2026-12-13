@@ -114,7 +114,7 @@ pub struct Controller {
     /// 托盘当前实际生效的 tooltip 文本（缓存，用于去重：文本没变就不再调
     /// Shell_NotifyIconW；重建托盘时重置为新托盘的基础 tooltip）。
     applied_tooltip: Mutex<Option<String>>,
-    tx_work: Sender<WorkItem>,
+    tx_work: crate::worker::WorkTx,
     tx_ctrl: Sender<SelectionDone>,
     rx_ctrl: Mutex<Receiver<SelectionDone>>,
     rx_hotkey: Mutex<Receiver<()>>,
@@ -245,6 +245,9 @@ impl Controller {
         *self.error_hint.lock().unwrap() = None; // 新一轮截图清除上一轮的错误提示
         *self.status.lock().unwrap() = "选区中：拖拽选择，ESC 取消".into();
         tracing::debug!("开始选区");
+        // 用户拖选区的这段时间里，引擎子进程并行启动并加载模型：
+        // 把约 370 ms 的加载藏进交互里，空闲退出再激进也不拖慢出字。
+        self.tx_work.prewarm();
         let layered = self.config.lock().unwrap().capture_layered;
         let tx = self.tx_ctrl.clone();
         let spawned =
