@@ -191,7 +191,7 @@ pub fn unzip_to_stage(zip_bytes: &[u8], root: &Path) -> Result<PathBuf> {
     let mut archive = zip::ZipArchive::new(reader).context("ZIP 解析失败")?;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).context("读取 ZIP 条目失败")?;
-        let name = entry.name().to_owned();
+        let name = entry.name().context("ZIP 条目名无效")?.to_string();
         // 防止路径穿越
         let rel = Path::new(&name);
         if rel

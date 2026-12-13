@@ -25,7 +25,7 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "ansi", "env-filter",
 ureq = { version = "2", default-features = false, features = ["native-tls"] }
 native-tls = "0.2"
 sha2 = "0.10"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
 # 开机自启：读写 HKCU 的 Run 键（安全 Rust 封装，不引入 unsafe）
 winreg = "0.55"
 
